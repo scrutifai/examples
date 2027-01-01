@@ -1,0 +1,47 @@
+diff --git a/tests/Controller/TimesheetControllerTest.php b/tests/Controller/TimesheetControllerTest.php
+index 53c7b395..6204331d 100644
+--- a/tests/Controller/TimesheetControllerTest.php
++++ b/tests/Controller/TimesheetControllerTest.php
+@@ -940,6 +940,42 @@ class TimesheetControllerTest extends AbstractControllerBaseTestCase
+         }
+     }
+ 
++    /**
++     * @return iterable<array{string, string}>
++     */
++    public static function getInvalidTagNames(): iterable
++    {
++        yield ['<b>bold</b>', 'The following characters are not allowed: < > " ='];
++        yield ['x', 'This value is too short. It should have 2 characters or more.'];
++    }
++
++    #[DataProvider('getInvalidTagNames')]
++    public function testMultiUpdateRejectsInvalidTagNames(string $tagName, string $message): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_SUPER_ADMIN);
++
++        $this->openMultiUpdateWithFourHourTimesheets($client);
++
++        // new tag names are not part of the choice list, so the values are posted directly
++        $form = $client->getCrawler()->filter('form[name=timesheet_multi_update]')->form();
++        $values = $form->getPhpValues();
++        $values['timesheet_multi_update']['tags'] = [$tagName];
++        $this->request($client, '/timesheet/multi-update', 'POST', $values);
++
++        self::assertTrue($client->getResponse()->isSuccessful());
++        self::assertStringContainsString($message, $client->getCrawler()->filter('form[name=timesheet_multi_update]')->text());
++
++        $em = $this->getEntityManager();
++        $em->clear();
++
++        /** @var Timesheet[] $timesheets */
++        $timesheets = $em->getRepository(Timesheet::class)->findAll();
++        self::assertCount(5, $timesheets);
++        foreach ($timesheets as $timesheet) {
++            self::assertCount(0, $timesheet->getTags());
++        }
++    }
++
+     public function testDuplicateAction(): void
+     {
+         $client = $this->getClientForAuthenticatedUser(User::ROLE_ADMIN);

@@ -1,0 +1,1411 @@
+diff --git a/src/Doctrine/TimesheetSubscriber.php b/src/Doctrine/TimesheetSubscriber.php
+index fdba2098..5d3f337a 100644
+--- a/src/Doctrine/TimesheetSubscriber.php
++++ b/src/Doctrine/TimesheetSubscriber.php
+@@ -91,8 +91,16 @@ final class TimesheetSubscriber implements EventSubscriber, DataSubscriberInterf
+             ksort($this->sorted);
+         }
+ 
++        $duration = $entity->getDuration(false);
++
+         foreach ($this->sorted as $calculator) {
+             $calculator->calculate($entity, $changes);
++
++            // changing begin, end or break does not change the duration, that is done by a calculator:
++            // make sure that the following calculators know the previous duration of existing records
++            if ($changes !== [] && !\array_key_exists('duration', $changes) && $entity->getDuration(false) !== $duration) {
++                $changes['duration'] = [$duration, $entity->getDuration(false)];
++            }
+         }
+     }
+ }
+diff --git a/src/Timesheet/Calculator/RateCalculator.php b/src/Timesheet/Calculator/RateCalculator.php
+index ba0ee330..e8c3e0a7 100644
+--- a/src/Timesheet/Calculator/RateCalculator.php
++++ b/src/Timesheet/Calculator/RateCalculator.php
+@@ -11,6 +11,7 @@ namespace App\Timesheet\Calculator;
+ 
+ use App\Entity\Timesheet;
+ use App\Timesheet\CalculatorInterface;
++use App\Timesheet\RateCalculator\RateCalculatorMode;
+ use App\Timesheet\RateServiceInterface;
+ 
+ /**
+@@ -18,16 +19,20 @@ use App\Timesheet\RateServiceInterface;
+  */
+ final class RateCalculator implements CalculatorInterface
+ {
+-    public function __construct(private readonly RateServiceInterface $service)
++    public function __construct(
++        private readonly RateServiceInterface $service,
++        private readonly RateCalculatorMode $calculatorMode
++    )
+     {
+     }
+ 
+     public function calculate(Timesheet $record, array $changeset): void
+     {
+         $rate = $this->service->calculate($record);
++        $internalRate = $this->getStoredInternalRate($record, $changeset, $rate->getInternalRate());
+ 
+         $record->setRate($rate->getRate());
+-        $record->setInternalRate($rate->getInternalRate());
++        $record->setInternalRate($internalRate ?? $rate->getInternalRate());
+ 
+         if ($rate->getHourlyRate() !== null) {
+             $record->setHourlyRate($rate->getHourlyRate());
+@@ -38,6 +43,73 @@ final class RateCalculator implements CalculatorInterface
+         }
+     }
+ 
++    /**
++     * Existing records must keep their internal rate, even if the base rates were changed in the meantime.
++     * The hourly rate is stored with the record and re-used, but for the internal rate only the total is known.
++     *
++     * @param array<string, array<mixed, mixed>> $changeset
++     * @return float|null null if the internal rate needs to be calculated from the current base rates
++     */
++    private function getStoredInternalRate(Timesheet $record, array $changeset, float $currentRate): ?float
++    {
++        $storedRate = $record->getInternalRate();
++
++        // new records have an empty changeset, the internal rate is null after the rates were reset
++        if ($changeset === [] || $storedRate === null || $record->isRunning()) {
++            return null;
++        }
++
++        // the internal rate can depend on all of these fields
++        foreach (['project', 'activity', 'user', 'hourlyRate', 'fixedRate', 'internalRate'] as $field) {
++            if (\array_key_exists($field, $changeset)) {
++                return null;
++            }
++        }
++
++        // running records do not have a rate until they are stopped
++        if (\array_key_exists('end', $changeset) && $changeset['end'][0] === null) {
++            return null;
++        }
++
++        $duration = $record->getDuration() ?? 0;
++        $oldDuration = \array_key_exists('duration', $changeset) ? $changeset['duration'][0] : $duration;
++
++        if ($oldDuration === $duration) {
++            return $storedRate;
++        }
++
++        // records without a previous duration do not have a usable internal rate
++        if (!\is_int($oldDuration)) {
++            return null;
++        }
++
++        try {
++            $record->setDuration($oldDuration);
++            $oldRate = $this->service->calculate($record)->getInternalRate();
++        } finally {
++            $record->setDuration($duration);
++        }
++
++        // the base rates did not change since the record was saved, so there is no need to use the (rounded) total
++        if ($oldRate === $storedRate) {
++            return null;
++        }
++
++        // fixed internal rates do not depend on the duration
++        if ($record->getFixedRate() !== null && $oldRate === $currentRate) {
++            return $storedRate;
++        }
++
++        $seconds = $this->calculatorMode->roundDuration($oldDuration);
++        if ($seconds <= 0) {
++            return null;
++        }
++
++        $currency = $record->getProject()?->getCustomer()?->getCurrency();
++
++        return $this->calculatorMode->calculateRate($storedRate / ($seconds / 3600), $duration, $currency);
++    }
++
+     public function getPriority(): int
+     {
+         return 300;
+diff --git a/tests/API/TimesheetControllerTest.php b/tests/API/TimesheetControllerTest.php
+index 50910e56..963c5416 100644
+--- a/tests/API/TimesheetControllerTest.php
++++ b/tests/API/TimesheetControllerTest.php
+@@ -22,6 +22,7 @@ use App\Entity\Team;
+ use App\Entity\Timesheet;
+ use App\Entity\TimesheetMeta;
+ use App\Entity\User;
++use App\Entity\UserPreference;
+ use App\Tests\DataFixtures\TimesheetFixtures;
+ use App\Tests\Mocks\TimesheetTestMetaFieldSubscriberMock;
+ use App\Tests\Mocks\TimesheetTestUrlMetaFieldSubscriberMock;
+@@ -1254,6 +1255,143 @@ class TimesheetControllerTest extends APIControllerBaseTestCase
+         self::assertFalse($result['billable']);
+     }
+ 
++    /**
++     * @return iterable<string, array{array<string, string|bool>, float, float}>
++     */
++    public static function getPatchKeepsRatesData(): iterable
++    {
++        // the record was created with 2 hours, an hourly rate of 1000 and an internal hourly rate of 500
++        yield 'description' => [['description' => 'changed'], 2000.0, 1000.0];
++        yield 'billable' => [['billable' => false], 2000.0, 1000.0];
++        yield 'begin and end with same duration' => [['begin' => '2026-03-11T14:00:00', 'end' => '2026-03-11T16:00:00'], 2000.0, 1000.0];
++        yield 'longer duration' => [['end' => '2026-03-10T13:00:00'], 3000.0, 1500.0];
++        yield 'shorter duration' => [['end' => '2026-03-10T10:30:00'], 500.0, 250.0];
++    }
++
++    /**
++     * @see https://github.com/kimai/kimai/issues/6394
++     *
++     * @param array<string, string|bool> $data
++     */
++    #[DataProvider('getPatchKeepsRatesData')]
++    public function testPatchActionKeepsRatesAfterUserRatesChanged(array $data, float $expectedRate, float $expectedInternalRate): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_ADMIN);
++        $id = $this->createTimesheetAndChangeUserRates();
++
++        $json = json_encode($data);
++        self::assertIsString($json);
++        $this->request($client, '/api/timesheets/' . $id, 'PATCH', [], $json);
++        self::assertTrue($client->getResponse()->isSuccessful());
++
++        $em = $this->getEntityManager();
++        $em->clear();
++        $timesheet = $em->getRepository(Timesheet::class)->find($id);
++        self::assertInstanceOf(Timesheet::class, $timesheet);
++        self::assertEquals(1000, $timesheet->getHourlyRate());
++        self::assertEquals($expectedRate, $timesheet->getRate());
++        self::assertEquals($expectedInternalRate, $timesheet->getInternalRate());
++    }
++
++    public function testPatchActionRecalculatesRatesOnChangedActivity(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_ADMIN);
++        $id = $this->createTimesheetAndChangeUserRates();
++
++        $em = $this->getEntityManager();
++        $activity = new Activity();
++        $activity->setName('another activity');
++        $em->persist($activity);
++        $em->flush();
++
++        $json = json_encode(['activity' => $activity->getId()]);
++        self::assertIsString($json);
++        $this->request($client, '/api/timesheets/' . $id, 'PATCH', [], $json);
++        self::assertTrue($client->getResponse()->isSuccessful());
++
++        $em->clear();
++        $timesheet = $em->getRepository(Timesheet::class)->find($id);
++        self::assertInstanceOf(Timesheet::class, $timesheet);
++        self::assertEquals(1100, $timesheet->getHourlyRate());
++        self::assertEquals(2200, $timesheet->getRate());
++        self::assertEquals(1100, $timesheet->getInternalRate());
++    }
++
++    /**
++     * The stored internal rate is rounded (4.1667), it must not be extrapolated if the base rates did not change.
++     */
++    public function testPatchActionWithLongerDurationHasExactInternalRate(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_ADMIN);
++        $em = $this->getEntityManager();
++        $user = $this->getUserByRole(User::ROLE_ADMIN);
++        $user->setPreferenceValue(UserPreference::HOURLY_RATE, 100);
++        $user->setPreferenceValue(UserPreference::INTERNAL_RATE, 50);
++        $em->persist($user);
++
++        $timezone = new \DateTimeZone($user->getTimezone());
++        $timesheet = new Timesheet();
++        $timesheet->setUser($user);
++        $timesheet->setProject($em->getRepository(Project::class)->find(1));
++        $timesheet->setActivity($em->getRepository(Activity::class)->find(1));
++        $timesheet->setBegin(new \DateTime('2026-03-10 10:00:00', $timezone));
++        $timesheet->setEnd(new \DateTime('2026-03-10 10:05:00', $timezone));
++        $em->persist($timesheet);
++        $em->flush();
++        self::assertSame(4.1667, $timesheet->getInternalRate());
++        $id = $timesheet->getId();
++
++        $json = json_encode(['end' => '2026-03-10T18:00:00']);
++        self::assertIsString($json);
++        $this->request($client, '/api/timesheets/' . $id, 'PATCH', [], $json);
++        self::assertTrue($client->getResponse()->isSuccessful());
++
++        $em->clear();
++        $timesheet = $em->getRepository(Timesheet::class)->find($id);
++        self::assertInstanceOf(Timesheet::class, $timesheet);
++        self::assertSame(28800, $timesheet->getDuration());
++        self::assertSame(800.0, $timesheet->getRate());
++        self::assertSame(400.0, $timesheet->getInternalRate());
++    }
++
++    /**
++     * Creates a record of 2 hours with the rates 1000 / 500 (internal) and changes the users rates to 1100 / 550 afterwards.
++     */
++    private function createTimesheetAndChangeUserRates(): int
++    {
++        $em = $this->getEntityManager();
++        $user = $this->getUserByRole(User::ROLE_ADMIN);
++        $user->setPreferenceValue(UserPreference::HOURLY_RATE, 1000);
++        $user->setPreferenceValue(UserPreference::INTERNAL_RATE, 500);
++        $em->persist($user);
++        $em->flush();
++
++        $timezone = new \DateTimeZone($user->getTimezone());
++        $timesheet = new Timesheet();
++        $timesheet->setUser($user);
++        $timesheet->setProject($em->getRepository(Project::class)->find(1));
++        $timesheet->setActivity($em->getRepository(Activity::class)->find(1));
++        $timesheet->setBegin(new \DateTime('2026-03-10 10:00:00', $timezone));
++        $timesheet->setEnd(new \DateTime('2026-03-10 12:00:00', $timezone));
++        $em->persist($timesheet);
++        $em->flush();
++
++        self::assertEquals(1000, $timesheet->getHourlyRate());
++        self::assertEquals(2000, $timesheet->getRate());
++        self::assertEquals(1000, $timesheet->getInternalRate());
++
++        $user->setPreferenceValue(UserPreference::HOURLY_RATE, 1100);
++        $user->setPreferenceValue(UserPreference::INTERNAL_RATE, 550);
++        $em->persist($user);
++        $em->flush();
++        $em->clear();
++
++        $id = $timesheet->getId();
++        self::assertIsInt($id);
++
++        return $id;
++    }
++
+     public function testPatchActionRejectsReassigningOwnTimesheetToTeamRestrictedVisibleProject(): void
+     {
+         $client = $this->getClientForAuthenticatedUser(User::ROLE_USER);
+diff --git a/tests/Timesheet/Calculator/RateCalculatorTest.php b/tests/Timesheet/Calculator/RateCalculatorTest.php
+index 7b9cfae3..a9761acc 100644
+--- a/tests/Timesheet/Calculator/RateCalculatorTest.php
++++ b/tests/Timesheet/Calculator/RateCalculatorTest.php
+@@ -20,6 +20,9 @@ use App\Entity\User;
+ use App\Entity\UserPreference;
+ use App\Tests\Mocks\RateServiceFactory;
+ use App\Timesheet\Calculator\RateCalculator;
++use App\Timesheet\RateCalculator\ClassicRateCalculator;
++use App\Timesheet\RateCalculator\DecimalRateCalculator;
++use App\Timesheet\RateCalculator\RateCalculatorMode;
+ use App\Timesheet\RateService;
+ use PHPUnit\Framework\Attributes\CoversClass;
+ use PHPUnit\Framework\Attributes\DataProvider;
+@@ -44,7 +47,7 @@ class RateCalculatorTest extends TestCase
+         $record->setActivity(new Activity());
+         $record->setUser($this->getTestUser());
+ 
+-        $sut = new RateCalculator($this->getRateService());
++        $sut = new RateCalculator($this->getRateService(), new ClassicRateCalculator());
+         $sut->calculate($record, []);
+         self::assertEquals($rate, $record->getRate());
+     }
+@@ -68,7 +71,7 @@ class RateCalculatorTest extends TestCase
+         $record->setActivity(new Activity());
+         $record->setUser($this->getTestUser());
+ 
+-        $sut = new RateCalculator($this->getRateService());
++        $sut = new RateCalculator($this->getRateService(), new ClassicRateCalculator());
+         $sut->calculate($record, []);
+         self::assertEquals(10, $record->getRate());
+     }
+@@ -180,12 +183,187 @@ class RateCalculatorTest extends TestCase
+             $rates[] = $rate;
+         }
+ 
+-        $sut = new RateCalculator($this->getRateService([], $rates));
++        $sut = new RateCalculator($this->getRateService([], $rates), new ClassicRateCalculator());
+         $sut->calculate($timesheet, []);
+         self::assertEquals($expectedRate, $timesheet->getRate());
+         self::assertEquals($expectedInternalRate, $timesheet->getInternalRate());
+     }
+ 
++    /**
++     * The record was saved with 2 hours and the rates 1000 / 500 (internal), the user has the rates 1100 / 550 (internal) now.
++     *
++     * @return iterable<string, array{array<string, array<mixed>>, int, float|null, float}>
++     */
++    public static function getExistingRecordData(): iterable
++    {
++        // changeset, new duration, stored internal rate, expected internal rate
++        yield 'description' => [['description' => ['foo', 'bar']], 7200, 1000.0, 1000.0];
++        yield 'billable' => [['billable' => [true, false]], 7200, 1000.0, 1000.0];
++        yield 'internal rate of zero' => [['description' => ['foo', 'bar']], 7200, 0.0, 0.0];
++        yield 'longer duration' => [['duration' => [7200, 10800]], 10800, 1000.0, 1500.0];
++        yield 'shorter duration' => [['duration' => [7200, 1800]], 1800, 1000.0, 250.0];
++        yield 'duration changed back by calculator' => [['duration' => [7200, 7300]], 7200, 1000.0, 1000.0];
++        // these need to be calculated with the current rates
++        yield 'new record' => [[], 7200, 1000.0, 1100.0];
++        yield 'record without internal rate' => [['description' => ['foo', 'bar']], 7200, null, 1100.0];
++        yield 'record without internal rate, longer duration' => [['duration' => [7200, 10800]], 10800, null, 1650.0];
++        yield 'stopped record' => [['end' => [null, new \DateTime()], 'duration' => [0, 7200]], 7200, 0.0, 1100.0];
++        yield 'previous duration was zero' => [['duration' => [0, 7200]], 7200, 1000.0, 1100.0];
++        yield 'previous duration was null' => [['duration' => [null, 7200]], 7200, 1000.0, 1100.0];
++        foreach (['project', 'activity', 'user', 'hourlyRate', 'fixedRate', 'internalRate'] as $field) {
++            yield $field => [[$field => [1, 2]], 7200, 1000.0, 1100.0];
++        }
++    }
++
++    /**
++     * @see https://github.com/kimai/kimai/issues/6394
++     *
++     * @param array<string, array<mixed>> $changeset
++     */
++    #[DataProvider('getExistingRecordData')]
++    public function testInternalRateOfExistingRecord(array $changeset, int $duration, ?float $internalRate, float $expectedInternalRate): void
++    {
++        $record = $this->createExistingRecord($duration, $internalRate, $this->getTestUser(1100, 550));
++        $record->setHourlyRate(1000);
++
++        $sut = new RateCalculator($this->getRateService(), new ClassicRateCalculator());
++        $sut->calculate($record, $changeset);
++
++        self::assertEquals(1000, $record->getHourlyRate());
++        self::assertEquals(1000 * $duration / 3600, $record->getRate());
++        self::assertEquals($expectedInternalRate, $record->getInternalRate());
++    }
++
++    public function testInternalRateOfExistingRecordWithoutCurrentInternalRate(): void
++    {
++        $record = $this->createExistingRecord(10800, 1000.0, $this->getTestUser(1100, 0));
++        $record->setHourlyRate(1000);
++
++        $sut = new RateCalculator($this->getRateService(), new ClassicRateCalculator());
++        $sut->calculate($record, ['duration' => [7200, 10800]]);
++
++        self::assertEquals(1500, $record->getInternalRate());
++    }
++
++    public function testInternalRateOfRunningRecordIsZero(): void
++    {
++        $record = $this->createExistingRecord(7200, 1000.0, $this->getTestUser(1100, 550));
++        $record->setHourlyRate(1000);
++        $record->setEnd(null);
++
++        $sut = new RateCalculator($this->getRateService(), new ClassicRateCalculator());
++        $sut->calculate($record, ['end' => [new \DateTime(), null]]);
++
++        self::assertEquals(0, $record->getRate());
++        self::assertEquals(0, $record->getInternalRate());
++    }
++
++    /**
++     * The hourly rate is stored including the factor and re-used, the internal rate must not lose the factor either.
++     */
++    public function testInternalRateOfExistingRecordKeepsFactor(): void
++    {
++        $rules = ['all' => ['days' => ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'], 'factor' => 1.5]];
++        $sut = new RateCalculator($this->getRateService($rules), new ClassicRateCalculator());
++
++        $record = $this->createExistingRecord(7200, null, $this->getTestUser(1000, 500));
++        $sut->calculate($record, []);
++        self::assertEquals(1500, $record->getHourlyRate());
++        self::assertEquals(3000, $record->getRate());
++        self::assertEquals(1500, $record->getInternalRate());
++
++        $sut->calculate($record, ['description' => ['foo', 'bar']]);
++        self::assertEquals(3000, $record->getRate());
++        self::assertEquals(1500, $record->getInternalRate());
++
++        $record->setDuration(10800);
++        $sut->calculate($record, ['duration' => [7200, 10800]]);
++        self::assertEquals(4500, $record->getRate());
++        self::assertEquals(2250, $record->getInternalRate());
++    }
++
++    /**
++     * @return iterable<string, array{RateCalculatorMode, float, float, int, int, float}>
++     */
++    public static function getInternalRateRoundingData(): iterable
++    {
++        // mode, old internal rate, new internal rate, old duration, new duration, expected internal rate
++        // 5 minutes at 50 are stored as 4.1667: extrapolating that total to 8 hours would result in 400.0032
++        yield 'classic, same rate' => [new ClassicRateCalculator(), 50, 50, 300, 28800, 400.0];
++        // 5 minutes = 0.08 hours at 47.35 are stored as 3.79: extrapolating that total to 8 hours would result in 379.00
++        yield 'decimal, same rate' => [new DecimalRateCalculator(), 47.35, 47.35, 300, 28800, 378.8];
++        // 10 minutes = 0.17 hours at 50 are stored as 8.50: using the exact duration of 10 minutes would result in 408.00
++        yield 'decimal, changed rate' => [new DecimalRateCalculator(), 50, 77, 600, 28800, 400.0];
++    }
++
++    #[DataProvider('getInternalRateRoundingData')]
++    public function testInternalRateOfExistingRecordIsNotDistortedByRounding(RateCalculatorMode $mode, float $oldRate, float $newRate, int $oldDuration, int $duration, float $expectedInternalRate): void
++    {
++        $user = $this->getTestUser(100, $oldRate);
++        $sut = new RateCalculator((new RateServiceFactory($this))->create([], [], $mode), $mode);
++
++        $record = $this->createExistingRecord($oldDuration, null, $user);
++        $sut->calculate($record, []);
++
++        $user->setPreferenceValue(UserPreference::INTERNAL_RATE, $newRate);
++        $record->setDuration($duration);
++        $sut->calculate($record, ['duration' => [$oldDuration, $duration]]);
++
++        self::assertSame($expectedInternalRate, $record->getInternalRate());
++    }
++
++    /**
++     * @return iterable<string, array{array<string, array<mixed>>, int, float, bool, float}>
++     */
++    public static function getExistingFixedRateRecordData(): iterable
++    {
++        // changeset, new duration, stored internal rate, use rate rule, expected internal rate
++        yield 'hourly internal rate, description' => [['description' => ['foo', 'bar']], 7200, 1000.0, false, 1000.0];
++        yield 'hourly internal rate, duration' => [['duration' => [7200, 10800]], 10800, 1000.0, false, 1500.0];
++        yield 'fixed internal rate, description' => [['description' => ['foo', 'bar']], 7200, 30.0, true, 30.0];
++        yield 'fixed internal rate, duration' => [['duration' => [7200, 10800]], 10800, 30.0, true, 30.0];
++        yield 'fixed internal rate, stopped record' => [['end' => [null, new \DateTime()], 'duration' => [0, 7200]], 7200, 0.0, true, 40.0];
++    }
++
++    /**
++     * @param array<string, array<mixed>> $changeset
++     */
++    #[DataProvider('getExistingFixedRateRecordData')]
++    public function testInternalRateOfExistingRecordWithFixedRate(array $changeset, int $duration, float $internalRate, bool $useRule, float $expectedInternalRate): void
++    {
++        $rates = [];
++        if ($useRule) {
++            $rate = new ProjectRate();
++            $rate->setRate(60);
++            $rate->setInternalRate(40);
++            $rate->setIsFixed(true);
++            $rates[] = $rate;
++        }
++
++        $record = $this->createExistingRecord($duration, $internalRate, $this->getTestUser(1100, 550));
++        $record->setFixedRate(50);
++
++        $sut = new RateCalculator($this->getRateService([], $rates), new ClassicRateCalculator());
++        $sut->calculate($record, $changeset);
++
++        self::assertEquals(50, $record->getFixedRate());
++        self::assertEquals(50, $record->getRate());
++        self::assertEquals($expectedInternalRate, $record->getInternalRate());
++    }
++
++    private function createExistingRecord(int $duration, ?float $internalRate, User $user): Timesheet
++    {
++        $record = new Timesheet();
++        $record->setBegin(new \DateTime('-10 hours'));
++        $record->setEnd(new \DateTime());
++        $record->setDuration($duration);
++        $record->setInternalRate($internalRate);
++        $record->setActivity(new Activity());
++        $record->setUser($user);
++
++        return $record;
++    }
++
+     protected function getTestUser(?float $rate = 75.0, ?float $internalRate = 75.0): User
+     {
+         $user = new User();
+@@ -209,7 +387,7 @@ class RateCalculatorTest extends TestCase
+ 
+         self::assertEquals(0, $record->getRate());
+ 
+-        $sut = new RateCalculator($this->getRateService());
++        $sut = new RateCalculator($this->getRateService(), new ClassicRateCalculator());
+         $sut->calculate($record, []);
+         self::assertEquals(0, $record->getRate());
+     }
+@@ -234,7 +412,7 @@ class RateCalculatorTest extends TestCase
+ 
+         $record->setEnd($end);
+ 
+-        $sut = new RateCalculator($this->getRateService($rules));
++        $sut = new RateCalculator($this->getRateService($rules), new ClassicRateCalculator());
+         $sut->calculate($record, []);
+ 
+         self::assertEquals($expectedRate, $record->getRate());
+diff --git a/src/Doctrine/TimesheetSubscriber.php b/src/Doctrine/TimesheetSubscriber.php
+index fdba2098..f4aee9f6 100644
+--- a/src/Doctrine/TimesheetSubscriber.php
++++ b/src/Doctrine/TimesheetSubscriber.php
+@@ -58,7 +58,14 @@ final class TimesheetSubscriber implements EventSubscriber, DataSubscriberInterf
+                 continue;
+             }
+ 
+-            $this->calculateFields($entity, $uow->getEntityChangeSet($entity));
++            $changes = $uow->getEntityChangeSet($entity);
++
++            // rounding rules and rates could have been changed since the record was saved
++            if (!$this->isExportToggle($changes)) {
++                $this->calculateFields($entity, $changes);
++            }
++
++            // always required, because other listeners changed the entity as well (e.g. the modified date)
+             $uow->recomputeSingleEntityChangeSet($meta, $entity);
+         }
+ 
+@@ -72,6 +79,19 @@ final class TimesheetSubscriber implements EventSubscriber, DataSubscriberInterf
+         }
+     }
+ 
++    /**
++     * Marking a record as (not) exported must not change its times and rates.
++     *
++     * The timezone is ignored, because it is adjusted to the user timezone on every update: this does not change the
++     * point in time of begin and end.
++     *
++     * @param array<string, mixed> $changes
++     */
++    private function isExportToggle(array $changes): bool
++    {
++        return \array_key_exists('exported', $changes) && array_diff(array_keys($changes), ['exported', 'timezone']) === [];
++    }
++
+     private function calculateFields(Timesheet $entity, array $changes = []): void
+     {
+         if ($this->sorted === null) {
+diff --git a/tests/API/TimesheetControllerTest.php b/tests/API/TimesheetControllerTest.php
+index 50910e56..cc29710d 100644
+--- a/tests/API/TimesheetControllerTest.php
++++ b/tests/API/TimesheetControllerTest.php
+@@ -2101,6 +2101,117 @@ class TimesheetControllerTest extends APIControllerBaseTestCase
+         self::assertFalse($timesheet->isExported());
+     }
+ 
++    /**
++     * @see https://github.com/kimai/kimai/issues/3633
++     */
++    public function testExportActionKeepsTimesAndRates(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_ADMIN);
++        $id = $this->createTimesheetAndChangeRoundingRules();
++
++        foreach ([true, false] as $exported) {
++            $this->request($client, '/api/timesheets/' . $id . '/export', 'PATCH');
++            self::assertTrue($client->getResponse()->isSuccessful());
++            $this->assertTimesAndRates($id, $exported, '2026-03-10 10:03:00', '2026-03-10 11:17:00', 4440, 123.3333);
++        }
++    }
++
++    public function testExportActionKeepsTimesAndRatesIfUserTimezoneChanged(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_ADMIN);
++        $id = $this->createTimesheetAndChangeRoundingRules('Asia/Tokyo');
++
++        $this->request($client, '/api/timesheets/' . $id . '/export', 'PATCH');
++        self::assertTrue($client->getResponse()->isSuccessful());
++        $this->assertTimesAndRates($id, true, '2026-03-10 10:03:00', '2026-03-10 11:17:00', 4440, 123.3333);
++    }
++
++    /**
++     * @return iterable<string, array{array<string, string|bool>, string, string, int, float}>
++     */
++    public static function getPatchExportedData(): iterable
++    {
++        yield 'only exported' => [['exported' => true], '2026-03-10 10:03:00', '2026-03-10 11:17:00', 4440, 123.3333];
++        // the rounding rules must be applied if the times are changed
++        yield 'exported and end' => [['exported' => true, 'end' => '2026-03-10T11:20:00'], '2026-03-10 10:00:00', '2026-03-10 11:30:00', 5400, 150.0];
++    }
++
++    /**
++     * @param array<string, string|bool> $data
++     */
++    #[DataProvider('getPatchExportedData')]
++    public function testPatchActionWithExported(array $data, string $begin, string $end, int $duration, float $rate): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_ADMIN);
++        $id = $this->createTimesheetAndChangeRoundingRules();
++
++        $json = json_encode($data);
++        self::assertIsString($json);
++        $this->request($client, '/api/timesheets/' . $id, 'PATCH', [], $json);
++        self::assertTrue($client->getResponse()->isSuccessful());
++        $this->assertTimesAndRates($id, true, $begin, $end, $duration, $rate);
++    }
++
++    /**
++     * Creates a record from 10:03 to 11:17 with the default rounding rules and changes them to 15 minutes afterwards.
++     */
++    private function createTimesheetAndChangeRoundingRules(?string $newTimezone = null): int
++    {
++        $em = $this->getEntityManager();
++        $user = $this->getUserByRole(User::ROLE_ADMIN);
++        $user->setTimezone(self::TEST_TIMEZONE);
++        $em->persist($user);
++
++        $timezone = new \DateTimeZone(self::TEST_TIMEZONE);
++        $timesheet = new Timesheet();
++        $timesheet->setUser($user);
++        $timesheet->setProject($em->getRepository(Project::class)->find(1));
++        $timesheet->setActivity($em->getRepository(Activity::class)->find(1));
++        $timesheet->setBegin(new \DateTime('2026-03-10 10:03:00', $timezone));
++        $timesheet->setEnd(new \DateTime('2026-03-10 11:17:00', $timezone));
++        $timesheet->setHourlyRate(100);
++        $em->persist($timesheet);
++        $em->flush();
++
++        $id = $timesheet->getId();
++        self::assertIsInt($id);
++        $this->assertTimesAndRates($id, false, '2026-03-10 10:03:00', '2026-03-10 11:17:00', 4440, 123.3333);
++
++        if ($newTimezone !== null) {
++            $user = $this->getUserByRole(User::ROLE_ADMIN);
++            $user->setTimezone($newTimezone);
++            $em->persist($user);
++            $em->flush();
++        }
++
++        foreach (['begin', 'end', 'duration'] as $name) {
++            $this->setSystemConfiguration('timesheet.rounding.default.' . $name, 15);
++        }
++
++        // the rounding rules are cached in the service
++        self::ensureKernelShutdown();
++
++        return $id;
++    }
++
++    private function assertTimesAndRates(int $id, bool $exported, string $begin, string $end, int $duration, float $rate): void
++    {
++        $em = $this->getEntityManager();
++        $em->clear();
++        $timesheet = $em->getRepository(Timesheet::class)->find($id);
++        self::assertInstanceOf(Timesheet::class, $timesheet);
++
++        $timezone = new \DateTimeZone(self::TEST_TIMEZONE);
++        self::assertSame($exported, $timesheet->isExported());
++        self::assertEquals(new \DateTime($begin, $timezone), $timesheet->getBegin());
++        self::assertEquals(new \DateTime($end, $timezone), $timesheet->getEnd());
++        self::assertSame($duration, $timesheet->getDuration());
++        self::assertSame(100.0, $timesheet->getHourlyRate());
++        self::assertSame($rate, $timesheet->getRate());
++        // the user has no internal rate, so the hourly rate is used
++        self::assertSame($rate, $timesheet->getInternalRate());
++    }
++
+     public function testExportNotAllowedForUser(): void
+     {
+         $client = $this->getClientForAuthenticatedUser(User::ROLE_USER);
+diff --git a/tests/Doctrine/TimesheetSubscriberTest.php b/tests/Doctrine/TimesheetSubscriberTest.php
+index ec2bf4ff..6bde9a03 100644
+--- a/tests/Doctrine/TimesheetSubscriberTest.php
++++ b/tests/Doctrine/TimesheetSubscriberTest.php
+@@ -10,8 +10,15 @@
+ namespace App\Tests\Doctrine;
+ 
+ use App\Doctrine\TimesheetSubscriber;
++use App\Entity\Timesheet;
++use App\Timesheet\CalculatorInterface;
++use Doctrine\ORM\EntityManagerInterface;
++use Doctrine\ORM\Event\OnFlushEventArgs;
+ use Doctrine\ORM\Events;
++use Doctrine\ORM\Mapping\ClassMetadata;
++use Doctrine\ORM\UnitOfWork;
+ use PHPUnit\Framework\Attributes\CoversClass;
++use PHPUnit\Framework\Attributes\DataProvider;
+ use PHPUnit\Framework\TestCase;
+ 
+ #[CoversClass(TimesheetSubscriber::class)]
+@@ -23,4 +30,72 @@ class TimesheetSubscriberTest extends TestCase
+         $events = $sut->getSubscribedEvents();
+         self::assertTrue(\in_array(Events::onFlush, $events));
+     }
++
++    /**
++     * @return iterable<string, array{array<string, array<mixed>>, int}>
++     */
++    public static function getChangesets(): iterable
++    {
++        // changeset, expected number of calculations
++        yield 'exported' => [['exported' => [false, true]], 0];
++        yield 'not exported' => [['exported' => [true, false]], 0];
++        yield 'exported with adjusted timezone' => [['exported' => [false, true], 'timezone' => ['Europe/Berlin', 'UTC']], 0];
++        yield 'exported and end' => [['exported' => [false, true], 'end' => [new \DateTime('2026-03-10 12:00:00'), new \DateTime('2026-03-10 13:00:00')]], 1];
++        yield 'exported and fixed rate' => [['exported' => [false, true], 'fixedRate' => [null, 10.0]], 1];
++        yield 'exported and custom-field' => [['exported' => [false, true], 'modifiedAt' => [null, new \DateTimeImmutable()]], 1];
++        yield 'timezone' => [['timezone' => ['Europe/Berlin', 'UTC']], 1];
++        yield 'description' => [['description' => ['foo', 'bar']], 1];
++    }
++
++    /**
++     * @see https://github.com/kimai/kimai/issues/3633
++     *
++     * @param array<string, array<mixed>> $changeset
++     */
++    #[DataProvider('getChangesets')]
++    public function testUpdateSkipsCalculatorsOnlyForExportToggle(array $changeset, int $expectedCalculations): void
++    {
++        $timesheet = new Timesheet();
++
++        $calculator = $this->createMock(CalculatorInterface::class);
++        $calculator->method('getPriority')->willReturn(100);
++        $calculator->expects(self::exactly($expectedCalculations))->method('calculate')->with($timesheet, $changeset);
++
++        $uow = $this->createMock(UnitOfWork::class);
++        $uow->method('getScheduledEntityUpdates')->willReturn([$timesheet]);
++        $uow->method('getScheduledEntityInsertions')->willReturn([]);
++        $uow->method('getEntityChangeSet')->willReturn($changeset);
++        // changes from other listeners would be lost otherwise
++        $uow->expects(self::once())->method('recomputeSingleEntityChangeSet');
++
++        $sut = new TimesheetSubscriber([$calculator]);
++        $sut->onFlush($this->createEventArgs($uow));
++    }
++
++    public function testInsertOfExportedRecordUsesCalculators(): void
++    {
++        $timesheet = new Timesheet();
++        $timesheet->setExported(true);
++
++        $calculator = $this->createMock(CalculatorInterface::class);
++        $calculator->method('getPriority')->willReturn(100);
++        $calculator->expects(self::once())->method('calculate')->with($timesheet, []);
++
++        $uow = $this->createMock(UnitOfWork::class);
++        $uow->method('getScheduledEntityUpdates')->willReturn([]);
++        $uow->method('getScheduledEntityInsertions')->willReturn([$timesheet]);
++        $uow->expects(self::once())->method('recomputeSingleEntityChangeSet');
++
++        $sut = new TimesheetSubscriber([$calculator]);
++        $sut->onFlush($this->createEventArgs($uow));
++    }
++
++    private function createEventArgs(UnitOfWork $uow): OnFlushEventArgs
++    {
++        $em = $this->createMock(EntityManagerInterface::class);
++        $em->method('getUnitOfWork')->willReturn($uow);
++        $em->method('getClassMetadata')->willReturn(new ClassMetadata(Timesheet::class));
++
++        return new OnFlushEventArgs($em);
++    }
+ }
+diff --git a/src/Export/Package/SpoutSpreadsheet.php b/src/Export/Package/SpoutSpreadsheet.php
+index 7f3e8956..82031f17 100644
+--- a/src/Export/Package/SpoutSpreadsheet.php
++++ b/src/Export/Package/SpoutSpreadsheet.php
+@@ -10,6 +10,8 @@
+ namespace App\Export\Package;
+ 
+ use App\Constants;
++use App\Export\Package\CellFormatter\TextFormatter;
++use App\Utils\StringHelper;
+ use OpenSpout\Common\Entity\Cell;
+ use OpenSpout\Common\Entity\Cell\StringCell;
+ use OpenSpout\Common\Entity\Row;
+@@ -111,6 +113,10 @@ class SpoutSpreadsheet implements SpreadsheetPackage
+         $i = 0;
+         foreach ($columns as $column) {
+             if (!$isTotalsRow && \is_string($column)) {
++                if ($this->writer instanceof XLSXWriter) {
++                    // OpenSpout throws an exception for longer texts, CSV files have no such limit
++                    $column = (string) StringHelper::ensureMaxLength($column, TextFormatter::MAX_CHARACTERS_PER_CELL);
++                }
+                 $tmp[] = new StringCell($column, $this->styles[$i++]);
+             } else {
+                 $tmp[] = Cell::fromValue($column, $this->styles[$i++]); // @phpstan-ignore argument.type
+diff --git a/tests/Export/Base/XlsxRendererTest.php b/tests/Export/Base/XlsxRendererTest.php
+index ba24da07..b4c2b4c0 100644
+--- a/tests/Export/Base/XlsxRendererTest.php
++++ b/tests/Export/Base/XlsxRendererTest.php
+@@ -9,15 +9,27 @@
+ 
+ namespace App\Tests\Export\Base;
+ 
++use App\Entity\Activity;
++use App\Entity\ActivityMeta;
++use App\Entity\Customer;
++use App\Entity\CustomerMeta;
++use App\Entity\Project;
++use App\Entity\ProjectMeta;
++use App\Entity\Tag;
++use App\Entity\Timesheet;
++use App\Entity\TimesheetMeta;
+ use App\Entity\User;
+ use App\Export\Base\AbstractSpreadsheetRenderer;
+ use App\Export\Base\XlsxRenderer;
+ use App\Export\ColumnConverter;
+ use App\Export\Package\SpoutSpreadsheet;
+ use App\Export\Renderer\XlsxRendererFactory;
++use App\Repository\Query\TimesheetQuery;
+ use App\Tests\Export\Renderer\AbstractRendererTestCase;
+ use App\Tests\Mocks\MetaFieldColumnSubscriberMock;
++use OpenSpout\Reader\XLSX\Reader;
+ use PHPUnit\Framework\Attributes\CoversClass;
++use PHPUnit\Framework\Attributes\DataProvider;
+ use PHPUnit\Framework\Attributes\Group;
+ use Symfony\Bundle\SecurityBundle\Security;
+ use Symfony\Component\EventDispatcher\EventDispatcher;
+@@ -81,4 +93,70 @@ class XlsxRendererTest extends AbstractRendererTestCase
+ 
+         self::assertFalse(file_exists($file->getRealPath()));
+     }
++
++    /**
++     * @return iterable<array{string}>
++     */
++    public static function getFreeTextFields(): iterable
++    {
++        yield ['description'];
++        yield ['tag'];
++        yield ['timesheet custom field'];
++        yield ['customer custom field'];
++        yield ['project custom field'];
++        yield ['activity custom field'];
++    }
++
++    /**
++     * Excel allows 32767 characters per cell and OpenSpout throws an exception for longer texts, see #6298.
++     */
++    #[DataProvider('getFreeTextFields')]
++    public function testRenderCutsTextExceedingTheExcelCellLimit(string $field): void
++    {
++        // multibyte, because the limit is counted in characters and not in bytes
++        $text = 'start' . str_repeat('ä', 32763);
++        self::assertSame(32768, mb_strlen($text));
++
++        $customer = new Customer('Customer Name');
++        $project = new Project();
++        $project->setCustomer($customer);
++        $activity = new Activity();
++        $timesheet = new Timesheet();
++        $timesheet->setProject($project);
++        $timesheet->setActivity($activity);
++        $timesheet->setBegin(new \DateTime());
++
++        match ($field) {
++            'description' => $timesheet->setDescription($text),
++            'tag' => $timesheet->addTag((new Tag())->setName($text)),
++            'timesheet custom field' => $timesheet->setMetaField((new TimesheetMeta())->setName('foo')->setValue($text)),
++            'customer custom field' => $customer->setMetaField((new CustomerMeta())->setName('customer-foo')->setValue($text)),
++            'project custom field' => $project->setMetaField((new ProjectMeta())->setName('project-foo')->setValue($text)),
++            'activity custom field' => $activity->setMetaField((new ActivityMeta())->setName('activity-foo')->setValue($text)),
++            default => self::fail('Unknown field: ' . $field),
++        };
++
++        $response = $this->getAbstractRenderer()->render([$timesheet], new TimesheetQuery());
++        self::assertInstanceOf(BinaryFileResponse::class, $response);
++        $filename = $response->getFile()->getPathname();
++
++        $longTexts = [];
++        $reader = new Reader();
++        $reader->open($filename);
++        foreach ($reader->getSheetIterator() as $sheet) {
++            foreach ($sheet->getRowIterator() as $row) {
++                foreach ($row->toArray() as $value) {
++                    if (\is_string($value) && str_starts_with($value, 'start')) {
++                        $longTexts[] = $value;
++                    }
++                }
++            }
++        }
++        $reader->close();
++        unlink($filename);
++
++        self::assertCount(1, $longTexts);
++        self::assertSame(32767, mb_strlen($longTexts[0]));
++        self::assertTrue(str_starts_with($text, $longTexts[0]));
++    }
+ }
+diff --git a/tests/Export/Package/SpoutSpreadsheetTest.php b/tests/Export/Package/SpoutSpreadsheetTest.php
+index 47eb0377..e43a9e5e 100644
+--- a/tests/Export/Package/SpoutSpreadsheetTest.php
++++ b/tests/Export/Package/SpoutSpreadsheetTest.php
+@@ -10,6 +10,7 @@
+ namespace App\Tests\Export\Package;
+ 
+ use App\Export\Package\CellFormatter\DefaultFormatter;
++use App\Export\Package\CellFormatter\TextFormatter;
+ use App\Export\Package\Column;
+ use App\Export\Package\SpoutSpreadsheet;
+ use OpenSpout\Writer\CSV\Writer;
+@@ -49,4 +50,20 @@ class SpoutSpreadsheetTest extends TestCase
+ 
+         self::assertGreaterThan(0, filesize($this->filename));
+     }
++
++    public function testCsvTextIsNotLimitedToTheExcelCellLimit(): void
++    {
++        $translator = $this->createMock(TranslatorInterface::class);
++        $translator->method('trans')->willReturnArgument(0);
++
++        $text = str_repeat('a', TextFormatter::MAX_CHARACTERS_PER_CELL + 1);
++
++        $spreadsheetPackage = new SpoutSpreadsheet(new Writer(), $translator);
++        $spreadsheetPackage->open($this->filename);
++        $spreadsheetPackage->setColumns([new Column('Foo', new DefaultFormatter())]);
++        $spreadsheetPackage->addRow([$text]);
++        $spreadsheetPackage->save();
++
++        self::assertStringContainsString($text, (string) file_get_contents($this->filename));
++    }
+ }
+diff --git a/src/API/TimesheetController.php b/src/API/TimesheetController.php
+index cd153d6f..ac7732a3 100644
+--- a/src/API/TimesheetController.php
++++ b/src/API/TimesheetController.php
+@@ -27,6 +27,7 @@ use App\Repository\UserRepository;
+ use App\Timesheet\TimesheetService;
+ use App\Timesheet\TrackingMode\TrackingModeInterface;
+ use App\Utils\SearchTerm;
++use App\Validator\Constraints\TimesheetExported;
+ use App\Validator\MetaFieldValidator;
+ use App\Validator\ValidationFailedException;
+ use FOS\RestBundle\Controller\Annotations as Rest;
+@@ -44,6 +45,7 @@ use Symfony\Component\Routing\Attribute\Route;
+ use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
+ use Symfony\Component\Security\Http\Attribute\IsGranted;
+ use Symfony\Component\Validator\Constraints;
++use Symfony\Component\Validator\Validator\ValidatorInterface;
+ 
+ #[Route(path: '/timesheets')]
+ #[IsGranted('API')]
+@@ -557,7 +559,7 @@ final class TimesheetController extends BaseApiController
+     #[OA\Response(response: 200, description: 'Switches the exported state on the record and therefor locks / unlocks it for further updates. Needs edit_export_*_timesheet permission.', content: new OA\JsonContent(ref: '#/components/schemas/TimesheetEntity'))]
+     #[OA\Parameter(name: 'id', in: 'path', description: 'Timesheet ID to switch export state', required: true)]
+     #[Route(methods: ['PATCH'], path: '/{id}/export', name: 'export_timesheet', requirements: ['id' => '\d+'])]
+-    public function exportAction(Timesheet $timesheet): Response
++    public function exportAction(Timesheet $timesheet, ValidatorInterface $validator): Response
+     {
+         if ($timesheet->isExported() && !$this->isGranted('edit_exported_timesheet')) {
+             throw $this->createAccessDeniedException('User cannot edit an exported timesheet');
+@@ -565,6 +567,11 @@ final class TimesheetController extends BaseApiController
+ 
+         $timesheet->setExported(!$timesheet->isExported());
+ 
++        $errors = $validator->validate($timesheet, new TimesheetExported());
++        if ($errors->count() > 0) {
++            throw new ValidationFailedException($errors);
++        }
++
+         $this->service->saveTimesheet($timesheet);
+ 
+         return $this->renderEntity($timesheet, self::GROUPS_ENTITY);
+diff --git a/src/Repository/TimesheetRepository.php b/src/Repository/TimesheetRepository.php
+index 8123c8a3..c784d829 100644
+--- a/src/Repository/TimesheetRepository.php
++++ b/src/Repository/TimesheetRepository.php
+@@ -918,6 +918,8 @@ class TimesheetRepository extends EntityRepository
+     }
+ 
+     /**
++     * Running timesheets are skipped, because their duration and rate will still change.
++     *
+      * @param Timesheet[]|int[] $timesheets
+      */
+     public function setExported(array $timesheets): void
+@@ -931,6 +933,7 @@ class TimesheetRepository extends EntityRepository
+                 ->update(Timesheet::class, 't')
+                 ->set('t.exported', ':exported')
+                 ->where($qb->expr()->in('t.id', ':ids'))
++                ->andWhere($qb->expr()->isNotNull('t.end'))
+                 ->setParameter('exported', true, Types::BOOLEAN)
+                 ->setParameter('ids', $timesheets)
+                 ->getQuery()
+diff --git a/src/Validator/Constraints/TimesheetExported.php b/src/Validator/Constraints/TimesheetExported.php
+index fa169791..0823a794 100644
+--- a/src/Validator/Constraints/TimesheetExported.php
++++ b/src/Validator/Constraints/TimesheetExported.php
+@@ -12,9 +12,11 @@ namespace App\Validator\Constraints;
+ final class TimesheetExported extends TimesheetConstraint
+ {
+     public const TIMESHEET_EXPORTED = 'kimai-timesheet-exported-01';
++    public const TIMESHEET_RUNNING = 'kimai-timesheet-exported-02';
+ 
+     protected const ERROR_NAMES = [
+         self::TIMESHEET_EXPORTED => 'This timesheet is already exported.',
++        self::TIMESHEET_RUNNING => 'A running timesheet cannot be exported.',
+     ];
+ 
+     public string $message = 'This timesheet is already exported.';
+diff --git a/src/Validator/Constraints/TimesheetExportedValidator.php b/src/Validator/Constraints/TimesheetExportedValidator.php
+index 0e750065..723bf5a0 100644
+--- a/src/Validator/Constraints/TimesheetExportedValidator.php
++++ b/src/Validator/Constraints/TimesheetExportedValidator.php
+@@ -31,6 +31,17 @@ final class TimesheetExportedValidator extends ConstraintValidator
+             throw new UnexpectedTypeException($value, TimesheetEntity::class);
+         }
+ 
++        // the duration and rate of a running timesheet will still change
++        if ($value->isExported() && $value->isRunning()) {
++            $this->context->buildViolation(TimesheetExported::getErrorName(TimesheetExported::TIMESHEET_RUNNING))
++                ->atPath('exported')
++                ->setTranslationDomain('validators')
++                ->setCode(TimesheetExported::TIMESHEET_RUNNING)
++                ->addViolation();
++
++            return;
++        }
++
+         if ($value->getId() === null) {
+             return;
+         }
+diff --git a/tests/API/TimesheetControllerTest.php b/tests/API/TimesheetControllerTest.php
+index 50910e56..c7d359e4 100644
+--- a/tests/API/TimesheetControllerTest.php
++++ b/tests/API/TimesheetControllerTest.php
+@@ -2116,6 +2116,78 @@ class TimesheetControllerTest extends APIControllerBaseTestCase
+         $this->assertEntityNotFoundForPatch(User::ROLE_ADMIN, '/api/timesheets/' . PHP_INT_MAX . '/export', []);
+     }
+ 
++    private function createRunningTimesheet(bool $exported = false): Timesheet
++    {
++        $fixture = new TimesheetFixtures($this->getUserByRole(User::ROLE_USER));
++        $fixture->setFixedStartDate(new \DateTime('-2 hours'));
++        $fixture->setAmountRunning(1);
++        $fixture->setExported($exported);
++
++        return $this->importFixture($fixture)[0];
++    }
++
++    private function assertExportedState(bool $expected, int $id): void
++    {
++        $em = $this->getEntityManager();
++        $em->clear();
++        $timesheet = $em->getRepository(Timesheet::class)->find($id);
++        self::assertInstanceOf(Timesheet::class, $timesheet);
++        self::assertSame($expected, $timesheet->isExported());
++    }
++
++    /**
++     * @see https://github.com/kimai/kimai/issues/6384
++     */
++    public function testExportNotAllowedForRunningTimesheet(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_TEAMLEAD);
++        $id = $this->createRunningTimesheet()->getId();
++        self::assertNotNull($id);
++
++        $this->request($client, '/api/timesheets/' . $id . '/export', 'PATCH');
++
++        self::assertEquals(400, $client->getResponse()->getStatusCode());
++        self::assertStringContainsString('A running timesheet cannot be exported.', (string) $client->getResponse()->getContent());
++        $this->assertExportedState(false, $id);
++    }
++
++    public function testExportCanBeRemovedFromRunningTimesheet(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_ADMIN);
++        $id = $this->createRunningTimesheet(true)->getId();
++        self::assertNotNull($id);
++
++        $this->request($client, '/api/timesheets/' . $id . '/export', 'PATCH');
++
++        self::assertTrue($client->getResponse()->isSuccessful());
++        $this->assertExportedState(false, $id);
++    }
++
++    public function testStopActionIsStillPossibleForExportedTimesheet(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_TEAMLEAD);
++        $id = $this->createRunningTimesheet(true)->getId();
++        self::assertNotNull($id);
++
++        $this->request($client, '/api/timesheets/' . $id . '/stop', 'PATCH');
++
++        self::assertTrue($client->getResponse()->isSuccessful());
++        $this->assertExportedState(true, $id);
++    }
++
++    public function testPatchActionCannotExportRunningTimesheet(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_TEAMLEAD);
++        $id = $this->createRunningTimesheet()->getId();
++        self::assertNotNull($id);
++
++        $this->request($client, '/api/timesheets/' . $id, 'PATCH', [], (string) json_encode(['exported' => true]));
++
++        self::assertEquals(400, $client->getResponse()->getStatusCode());
++        $this->assertApiCallValidationError($client->getResponse(), ['exported']);
++        $this->assertExportedState(false, $id);
++    }
++
+     public function testMetaActionThrowsNotFound(): void
+     {
+         $this->assertEntityNotFoundForPatch(User::ROLE_ADMIN, '/api/timesheets/' . PHP_INT_MAX . '/meta', []);
+diff --git a/tests/Controller/ExportControllerTest.php b/tests/Controller/ExportControllerTest.php
+index 7796f0c0..9f148f12 100644
+--- a/tests/Controller/ExportControllerTest.php
++++ b/tests/Controller/ExportControllerTest.php
+@@ -15,6 +15,7 @@ use App\Entity\Timesheet;
+ use App\Entity\User;
+ use App\Event\ExportItemsQueryEvent;
+ use App\Export\TooManyItemsExportException;
++use App\Repository\Query\TimesheetQuery;
+ use App\Tests\DataFixtures\ExportTemplateFixtures;
+ use App\Tests\DataFixtures\TimesheetFixtures;
+ use Doctrine\ORM\EntityManager;
+@@ -432,6 +433,33 @@ class ExportControllerTest extends AbstractControllerBaseTestCase
+         }
+     }
+ 
++    public function testExportActionDoesNotMarkRunningTimesheetsAsExported(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_ADMIN);
++
++        $fixture = new TimesheetFixtures($this->getUserByRole(User::ROLE_USER), 2);
++        $fixture->setAmountRunning(1);
++        $fixture->setFixedStartDate(new \DateTime('first day of this month 08:00:00'));
++        $this->importFixture($fixture);
++
++        $this->request($client, '/export/');
++        self::assertTrue($client->getResponse()->isSuccessful());
++
++        $this->submitExport($client, ['renderer' => 'print', 'markAsExported' => 1, 'state' => TimesheetQuery::STATE_ALL]);
++        self::assertTrue($client->getResponse()->isSuccessful());
++
++        // all 3 records + the summary footer are part of the export
++        self::assertCount(4, $client->getCrawler()->filter('section.export div#export-records table.dataTable tbody tr'));
++
++        $em = $this->getEntityManager();
++        $em->clear();
++        $timesheets = $em->getRepository(Timesheet::class)->findAll();
++        self::assertCount(3, $timesheets);
++        foreach ($timesheets as $timesheet) {
++            self::assertSame(!$timesheet->isRunning(), $timesheet->isExported());
++        }
++    }
++
+     public function testCreateTemplateIsSecure(): void
+     {
+         $this->assertUrlIsSecured('/export/template-create');
+diff --git a/tests/Controller/TimesheetTeamControllerTest.php b/tests/Controller/TimesheetTeamControllerTest.php
+index 5d72d42b..55a60c7a 100644
+--- a/tests/Controller/TimesheetTeamControllerTest.php
++++ b/tests/Controller/TimesheetTeamControllerTest.php
+@@ -585,4 +585,61 @@ class TimesheetTeamControllerTest extends AbstractControllerBaseTestCase
+         self::assertTrue($form->has('timesheet_admin_edit_form[end_time]'));
+         self::assertTrue($form->has('timesheet_admin_edit_form[duration]'));
+     }
++
++    public function testMultiUpdateCannotExportRunningTimesheets(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_SUPER_ADMIN);
++
++        $fixture = new TimesheetFixtures($this->getUserByRole(User::ROLE_USER), 1);
++        $fixture->setAmountRunning(1);
++        $fixture->setFixedStartDate(new \DateTime('-2 hours'));
++        $ids = [];
++        foreach ($this->importFixture($fixture) as $timesheet) {
++            $ids[] = $timesheet->getId();
++        }
++        self::assertCount(2, $ids);
++
++        $this->assertAccessIsGranted($client, '/team/timesheet/');
++        $form = $client->getCrawler()->filter('form[name=multi_update_table]')->form();
++        $form->getFormNode()->setAttribute('action', $this->createUrl('/team/timesheet/multi-update'));
++        $client->submit($form, ['multi_update_table' => ['entities' => implode(',', $ids)]]);
++        self::assertTrue($client->getResponse()->isSuccessful());
++
++        $form = $client->getCrawler()->filter('form[name=timesheet_multi_update]')->form();
++        $client->submit($form, ['timesheet_multi_update' => ['exported' => true]]);
++
++        self::assertTrue($client->getResponse()->isSuccessful());
++        self::assertStringContainsString('A running timesheet cannot be exported.', (string) $client->getResponse()->getContent());
++
++        $em = $this->getEntityManager();
++        $em->clear();
++        foreach ($em->getRepository(Timesheet::class)->findAll() as $timesheet) {
++            self::assertFalse($timesheet->isExported());
++        }
++    }
++
++    public function testEditActionCannotExportRunningTimesheet(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_SUPER_ADMIN);
++
++        $fixture = new TimesheetFixtures($this->getUserByRole(User::ROLE_USER));
++        $fixture->setAmountRunning(1);
++        $fixture->setFixedStartDate(new \DateTime('-2 hours'));
++        $id = $this->importFixture($fixture)[0]->getId();
++
++        $this->request($client, '/team/timesheet/' . $id . '/edit');
++        self::assertTrue($client->getResponse()->isSuccessful());
++
++        $form = $client->getCrawler()->filter('form[name=timesheet_admin_edit_form]')->form();
++        $client->submit($form, ['timesheet_admin_edit_form' => ['exported' => true]]);
++
++        self::assertTrue($client->getResponse()->isSuccessful());
++        self::assertStringContainsString('A running timesheet cannot be exported.', (string) $client->getResponse()->getContent());
++
++        $em = $this->getEntityManager();
++        $em->clear();
++        $timesheet = $em->getRepository(Timesheet::class)->find($id);
++        self::assertInstanceOf(Timesheet::class, $timesheet);
++        self::assertFalse($timesheet->isExported());
++    }
+ }
+diff --git a/tests/Repository/TimesheetRepositoryTest.php b/tests/Repository/TimesheetRepositoryTest.php
+index ca8bb7e7..ed07f01a 100644
+--- a/tests/Repository/TimesheetRepositoryTest.php
++++ b/tests/Repository/TimesheetRepositoryTest.php
+@@ -26,6 +26,7 @@ use App\Repository\ProjectRepository;
+ use App\Repository\Query\TimesheetQuery;
+ use App\Repository\Query\TimesheetQueryHint;
+ use App\Repository\TimesheetRepository;
++use App\Tests\DataFixtures\TimesheetFixtures;
+ use App\Utils\Pagination;
+ use App\Utils\SearchTerm;
+ use Doctrine\ORM\PersistentCollection;
+@@ -816,4 +817,22 @@ class TimesheetRepositoryTest extends AbstractRepositoryTestCase
+         $timesheet->setUser($user)->setProject($newProject)->setActivity($newActivity);
+         self::assertEquals([], $repository->findMatchingRates($timesheet));
+     }
++
++    public function testSetExportedSkipsRunningTimesheets(): void
++    {
++        $fixture = new TimesheetFixtures($this->getUserByRole(User::ROLE_USER), 2);
++        $fixture->setAmountRunning(1);
++        $timesheets = $this->importFixture($fixture);
++        self::assertCount(3, $timesheets);
++
++        $em = $this->getEntityManager();
++        /** @var TimesheetRepository $repository */
++        $repository = $em->getRepository(Timesheet::class);
++        $repository->setExported($timesheets);
++        $em->clear();
++
++        foreach ($repository->findAll() as $timesheet) {
++            self::assertSame(!$timesheet->isRunning(), $timesheet->isExported());
++        }
++    }
+ }
+diff --git a/tests/Validator/Constraints/TimesheetExportedValidatorTest.php b/tests/Validator/Constraints/TimesheetExportedValidatorTest.php
+index 3a15e6be..c1bcf711 100644
+--- a/tests/Validator/Constraints/TimesheetExportedValidatorTest.php
++++ b/tests/Validator/Constraints/TimesheetExportedValidatorTest.php
+@@ -100,6 +100,7 @@ class TimesheetExportedValidatorTest extends ConstraintValidatorTestCase
+         $this->validator->initialize($this->context);
+ 
+         $timesheet = new Timesheet();
++        $timesheet->setEnd(new \DateTime());
+         $timesheet->setExported(true);
+ 
+         $this->validator->validate($timesheet, new TimesheetExported());
+@@ -107,6 +108,19 @@ class TimesheetExportedValidatorTest extends ConstraintValidatorTestCase
+         $this->assertNoViolation();
+     }
+ 
++    public function testTriggersOnRunningTimesheet(): void
++    {
++        $timesheet = new Timesheet();
++        $timesheet->setExported(true);
++
++        $this->validator->validate($timesheet, new TimesheetExported());
++
++        $this->buildViolation('A running timesheet cannot be exported.')
++            ->atPath('property.path.exported')
++            ->setCode(TimesheetExported::TIMESHEET_RUNNING)
++            ->assertRaised();
++    }
++
+     public function testDoesNotTriggerIfNotExported(): void
+     {
+         $this->validator = $this->createMyValidator(false);
+diff --git a/translations/validators.en.xlf b/translations/validators.en.xlf
+index 41cbe717..a28ed7cc 100644
+--- a/translations/validators.en.xlf
++++ b/translations/validators.en.xlf
+@@ -94,6 +94,10 @@
+         <source>This timesheet is already exported.</source>
+         <target>This timesheet is already exported.</target>
+       </trans-unit>
++      <trans-unit id="zi2dWxg" resname="A running timesheet cannot be exported.">
++        <source>A running timesheet cannot be exported.</source>
++        <target>A running timesheet cannot be exported.</target>
++      </trans-unit>
+       <trans-unit id="gSAwscA" resname="Validation Failed">
+         <source>Validation Failed</source>
+         <target>There was a problem saving.</target>
+diff --git a/src/Controller/QuickEntryController.php b/src/Controller/QuickEntryController.php
+index 35da3c70..25834045 100644
+--- a/src/Controller/QuickEntryController.php
++++ b/src/Controller/QuickEntryController.php
+@@ -332,6 +332,7 @@ final class QuickEntryController extends AbstractController
+             'form' => $form->createView(),
+             'metaColumns' => $metaFields,
+             'locked' => $locked,
++            'allowOverlapping' => $this->configuration->isTimesheetAllowOverlappingRecords(),
+             'user' => $user,
+             'query' => $query,
+         ]);
+diff --git a/templates/quick-entry/index.html.twig b/templates/quick-entry/index.html.twig
+index 65248de1..d1489d85 100644
+--- a/templates/quick-entry/index.html.twig
++++ b/templates/quick-entry/index.html.twig
+@@ -9,6 +9,16 @@
+ {% endblock %}
+ 
+ {% block main %}
++    {% if not allowOverlapping %}
++        {% set warningMsg %}
++            {{ 'quick_entry.overlapping_disabled'|trans({'%setting%': 'timesheet.rules.allow_overlapping_records'|trans({}, 'system-configuration')}) }}
++            {% if is_granted('system_configuration') %}
++                <a href="{{ path('system_configuration_section', {'section': 'timesheet'}) }}" class="alert-link">{{ 'edit'|trans }}</a>
++            {% endif %}
++        {% endset %}
++        {% from '@theme/components/alert.html.twig' import alert %}
++        {{ alert({type: 'warning', description: warningMsg|raw, important: false, id: 'quick_entry_overlapping_warning'}) }}
++    {% endif %}
+     {% embed '@theme/embeds/card.html.twig' %}
+         {% import "macros/widgets.html.twig" as widgets %}
+         {% block box_attributes %}id="quick_entry_box"{% endblock %}
+diff --git a/tests/Controller/QuickEntryControllerTest.php b/tests/Controller/QuickEntryControllerTest.php
+index 666c3b48..929bf62d 100644
+--- a/tests/Controller/QuickEntryControllerTest.php
++++ b/tests/Controller/QuickEntryControllerTest.php
+@@ -68,6 +68,41 @@ class QuickEntryControllerTest extends AbstractControllerBaseTestCase
+         self::assertCount(10, $columns);
+     }
+ 
++    public function testIndexActionShowsNoOverlappingWarningByDefault(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_SUPER_ADMIN);
++        $this->request($client, '/quick_entry/');
++        self::assertTrue($client->getResponse()->isSuccessful());
++
++        self::assertEquals(0, $client->getCrawler()->filter('#quick_entry_overlapping_warning')->count());
++    }
++
++    public function testIndexActionWarnsIfOverlappingRecordsAreDisallowed(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_USER);
++        $this->setSystemConfiguration('timesheet.rules.allow_overlapping_records', false);
++        $this->request($client, '/quick_entry/');
++        self::assertTrue($client->getResponse()->isSuccessful());
++
++        $warning = $client->getCrawler()->filter('#quick_entry_overlapping_warning.alert-warning');
++        self::assertEquals(1, $warning->count());
++        self::assertStringContainsString('Allow overlapping time entries', $warning->text());
++        // users without access to the system configuration do not see the link
++        self::assertEquals(0, $warning->filter('a.alert-link')->count());
++    }
++
++    public function testIndexActionWarningLinksToSettingsForAdmins(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_SUPER_ADMIN);
++        $this->setSystemConfiguration('timesheet.rules.allow_overlapping_records', false);
++        $this->request($client, '/quick_entry/');
++        self::assertTrue($client->getResponse()->isSuccessful());
++
++        $link = $client->getCrawler()->filter('#quick_entry_overlapping_warning a.alert-link');
++        self::assertEquals(1, $link->count());
++        self::assertEquals($this->createUrl('/admin/system-config/edit/timesheet'), $link->attr('href'));
++    }
++
+     public function testIndexActionWith(): void
+     {
+         $client = $this->getClientForAuthenticatedUser();
+diff --git a/translations/messages.en.xlf b/translations/messages.en.xlf
+index 6111cd0f..fbafd3bd 100644
+--- a/translations/messages.en.xlf
++++ b/translations/messages.en.xlf
+@@ -1522,6 +1522,10 @@
+         <source>quick_entry.title</source>
+         <target>Weekly hours</target>
+       </trans-unit>
++      <trans-unit id="KYNH57t" resname="quick_entry.overlapping_disabled">
++        <source>quick_entry.overlapping_disabled</source>
++        <target>Weekly hours need the setting "%setting%": all new entries of a day start at the same time, so a second entry on the same day is rejected as overlapping.</target>
++      </trans-unit>
+       <trans-unit id="IPHM4iP" resname="updated_at">
+         <source>Updated at</source>
+         <target>Updated at</target>

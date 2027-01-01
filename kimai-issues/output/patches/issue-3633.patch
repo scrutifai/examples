@@ -1,0 +1,255 @@
+diff --git a/src/Doctrine/TimesheetSubscriber.php b/src/Doctrine/TimesheetSubscriber.php
+index fdba2098..f4aee9f6 100644
+--- a/src/Doctrine/TimesheetSubscriber.php
++++ b/src/Doctrine/TimesheetSubscriber.php
+@@ -58,7 +58,14 @@ final class TimesheetSubscriber implements EventSubscriber, DataSubscriberInterf
+                 continue;
+             }
+ 
+-            $this->calculateFields($entity, $uow->getEntityChangeSet($entity));
++            $changes = $uow->getEntityChangeSet($entity);
++
++            // rounding rules and rates could have been changed since the record was saved
++            if (!$this->isExportToggle($changes)) {
++                $this->calculateFields($entity, $changes);
++            }
++
++            // always required, because other listeners changed the entity as well (e.g. the modified date)
+             $uow->recomputeSingleEntityChangeSet($meta, $entity);
+         }
+ 
+@@ -72,6 +79,19 @@ final class TimesheetSubscriber implements EventSubscriber, DataSubscriberInterf
+         }
+     }
+ 
++    /**
++     * Marking a record as (not) exported must not change its times and rates.
++     *
++     * The timezone is ignored, because it is adjusted to the user timezone on every update: this does not change the
++     * point in time of begin and end.
++     *
++     * @param array<string, mixed> $changes
++     */
++    private function isExportToggle(array $changes): bool
++    {
++        return \array_key_exists('exported', $changes) && array_diff(array_keys($changes), ['exported', 'timezone']) === [];
++    }
++
+     private function calculateFields(Timesheet $entity, array $changes = []): void
+     {
+         if ($this->sorted === null) {
+diff --git a/tests/API/TimesheetControllerTest.php b/tests/API/TimesheetControllerTest.php
+index 50910e56..cc29710d 100644
+--- a/tests/API/TimesheetControllerTest.php
++++ b/tests/API/TimesheetControllerTest.php
+@@ -2101,6 +2101,117 @@ class TimesheetControllerTest extends APIControllerBaseTestCase
+         self::assertFalse($timesheet->isExported());
+     }
+ 
++    /**
++     * @see https://github.com/kimai/kimai/issues/3633
++     */
++    public function testExportActionKeepsTimesAndRates(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_ADMIN);
++        $id = $this->createTimesheetAndChangeRoundingRules();
++
++        foreach ([true, false] as $exported) {
++            $this->request($client, '/api/timesheets/' . $id . '/export', 'PATCH');
++            self::assertTrue($client->getResponse()->isSuccessful());
++            $this->assertTimesAndRates($id, $exported, '2026-03-10 10:03:00', '2026-03-10 11:17:00', 4440, 123.3333);
++        }
++    }
++
++    public function testExportActionKeepsTimesAndRatesIfUserTimezoneChanged(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_ADMIN);
++        $id = $this->createTimesheetAndChangeRoundingRules('Asia/Tokyo');
++
++        $this->request($client, '/api/timesheets/' . $id . '/export', 'PATCH');
++        self::assertTrue($client->getResponse()->isSuccessful());
++        $this->assertTimesAndRates($id, true, '2026-03-10 10:03:00', '2026-03-10 11:17:00', 4440, 123.3333);
++    }
++
++    /**
++     * @return iterable<string, array{array<string, string|bool>, string, string, int, float}>
++     */
++    public static function getPatchExportedData(): iterable
++    {
++        yield 'only exported' => [['exported' => true], '2026-03-10 10:03:00', '2026-03-10 11:17:00', 4440, 123.3333];
++        // the rounding rules must be applied if the times are changed
++        yield 'exported and end' => [['exported' => true, 'end' => '2026-03-10T11:20:00'], '2026-03-10 10:00:00', '2026-03-10 11:30:00', 5400, 150.0];
++    }
++
++    /**
++     * @param array<string, string|bool> $data
++     */
++    #[DataProvider('getPatchExportedData')]
++    public function testPatchActionWithExported(array $data, string $begin, string $end, int $duration, float $rate): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_ADMIN);
++        $id = $this->createTimesheetAndChangeRoundingRules();
++
++        $json = json_encode($data);
++        self::assertIsString($json);
++        $this->request($client, '/api/timesheets/' . $id, 'PATCH', [], $json);
++        self::assertTrue($client->getResponse()->isSuccessful());
++        $this->assertTimesAndRates($id, true, $begin, $end, $duration, $rate);
++    }
++
++    /**
++     * Creates a record from 10:03 to 11:17 with the default rounding rules and changes them to 15 minutes afterwards.
++     */
++    private function createTimesheetAndChangeRoundingRules(?string $newTimezone = null): int
++    {
++        $em = $this->getEntityManager();
++        $user = $this->getUserByRole(User::ROLE_ADMIN);
++        $user->setTimezone(self::TEST_TIMEZONE);
++        $em->persist($user);
++
++        $timezone = new \DateTimeZone(self::TEST_TIMEZONE);
++        $timesheet = new Timesheet();
++        $timesheet->setUser($user);
++        $timesheet->setProject($em->getRepository(Project::class)->find(1));
++        $timesheet->setActivity($em->getRepository(Activity::class)->find(1));
++        $timesheet->setBegin(new \DateTime('2026-03-10 10:03:00', $timezone));
++        $timesheet->setEnd(new \DateTime('2026-03-10 11:17:00', $timezone));
++        $timesheet->setHourlyRate(100);
++        $em->persist($timesheet);
++        $em->flush();
++
++        $id = $timesheet->getId();
++        self::assertIsInt($id);
++        $this->assertTimesAndRates($id, false, '2026-03-10 10:03:00', '2026-03-10 11:17:00', 4440, 123.3333);
++
++        if ($newTimezone !== null) {
++            $user = $this->getUserByRole(User::ROLE_ADMIN);
++            $user->setTimezone($newTimezone);
++            $em->persist($user);
++            $em->flush();
++        }
++
++        foreach (['begin', 'end', 'duration'] as $name) {
++            $this->setSystemConfiguration('timesheet.rounding.default.' . $name, 15);
++        }
++
++        // the rounding rules are cached in the service
++        self::ensureKernelShutdown();
++
++        return $id;
++    }
++
++    private function assertTimesAndRates(int $id, bool $exported, string $begin, string $end, int $duration, float $rate): void
++    {
++        $em = $this->getEntityManager();
++        $em->clear();
++        $timesheet = $em->getRepository(Timesheet::class)->find($id);
++        self::assertInstanceOf(Timesheet::class, $timesheet);
++
++        $timezone = new \DateTimeZone(self::TEST_TIMEZONE);
++        self::assertSame($exported, $timesheet->isExported());
++        self::assertEquals(new \DateTime($begin, $timezone), $timesheet->getBegin());
++        self::assertEquals(new \DateTime($end, $timezone), $timesheet->getEnd());
++        self::assertSame($duration, $timesheet->getDuration());
++        self::assertSame(100.0, $timesheet->getHourlyRate());
++        self::assertSame($rate, $timesheet->getRate());
++        // the user has no internal rate, so the hourly rate is used
++        self::assertSame($rate, $timesheet->getInternalRate());
++    }
++
+     public function testExportNotAllowedForUser(): void
+     {
+         $client = $this->getClientForAuthenticatedUser(User::ROLE_USER);
+diff --git a/tests/Doctrine/TimesheetSubscriberTest.php b/tests/Doctrine/TimesheetSubscriberTest.php
+index ec2bf4ff..6bde9a03 100644
+--- a/tests/Doctrine/TimesheetSubscriberTest.php
++++ b/tests/Doctrine/TimesheetSubscriberTest.php
+@@ -10,8 +10,15 @@
+ namespace App\Tests\Doctrine;
+ 
+ use App\Doctrine\TimesheetSubscriber;
++use App\Entity\Timesheet;
++use App\Timesheet\CalculatorInterface;
++use Doctrine\ORM\EntityManagerInterface;
++use Doctrine\ORM\Event\OnFlushEventArgs;
+ use Doctrine\ORM\Events;
++use Doctrine\ORM\Mapping\ClassMetadata;
++use Doctrine\ORM\UnitOfWork;
+ use PHPUnit\Framework\Attributes\CoversClass;
++use PHPUnit\Framework\Attributes\DataProvider;
+ use PHPUnit\Framework\TestCase;
+ 
+ #[CoversClass(TimesheetSubscriber::class)]
+@@ -23,4 +30,72 @@ class TimesheetSubscriberTest extends TestCase
+         $events = $sut->getSubscribedEvents();
+         self::assertTrue(\in_array(Events::onFlush, $events));
+     }
++
++    /**
++     * @return iterable<string, array{array<string, array<mixed>>, int}>
++     */
++    public static function getChangesets(): iterable
++    {
++        // changeset, expected number of calculations
++        yield 'exported' => [['exported' => [false, true]], 0];
++        yield 'not exported' => [['exported' => [true, false]], 0];
++        yield 'exported with adjusted timezone' => [['exported' => [false, true], 'timezone' => ['Europe/Berlin', 'UTC']], 0];
++        yield 'exported and end' => [['exported' => [false, true], 'end' => [new \DateTime('2026-03-10 12:00:00'), new \DateTime('2026-03-10 13:00:00')]], 1];
++        yield 'exported and fixed rate' => [['exported' => [false, true], 'fixedRate' => [null, 10.0]], 1];
++        yield 'exported and custom-field' => [['exported' => [false, true], 'modifiedAt' => [null, new \DateTimeImmutable()]], 1];
++        yield 'timezone' => [['timezone' => ['Europe/Berlin', 'UTC']], 1];
++        yield 'description' => [['description' => ['foo', 'bar']], 1];
++    }
++
++    /**
++     * @see https://github.com/kimai/kimai/issues/3633
++     *
++     * @param array<string, array<mixed>> $changeset
++     */
++    #[DataProvider('getChangesets')]
++    public function testUpdateSkipsCalculatorsOnlyForExportToggle(array $changeset, int $expectedCalculations): void
++    {
++        $timesheet = new Timesheet();
++
++        $calculator = $this->createMock(CalculatorInterface::class);
++        $calculator->method('getPriority')->willReturn(100);
++        $calculator->expects(self::exactly($expectedCalculations))->method('calculate')->with($timesheet, $changeset);
++
++        $uow = $this->createMock(UnitOfWork::class);
++        $uow->method('getScheduledEntityUpdates')->willReturn([$timesheet]);
++        $uow->method('getScheduledEntityInsertions')->willReturn([]);
++        $uow->method('getEntityChangeSet')->willReturn($changeset);
++        // changes from other listeners would be lost otherwise
++        $uow->expects(self::once())->method('recomputeSingleEntityChangeSet');
++
++        $sut = new TimesheetSubscriber([$calculator]);
++        $sut->onFlush($this->createEventArgs($uow));
++    }
++
++    public function testInsertOfExportedRecordUsesCalculators(): void
++    {
++        $timesheet = new Timesheet();
++        $timesheet->setExported(true);
++
++        $calculator = $this->createMock(CalculatorInterface::class);
++        $calculator->method('getPriority')->willReturn(100);
++        $calculator->expects(self::once())->method('calculate')->with($timesheet, []);
++
++        $uow = $this->createMock(UnitOfWork::class);
++        $uow->method('getScheduledEntityUpdates')->willReturn([]);
++        $uow->method('getScheduledEntityInsertions')->willReturn([$timesheet]);
++        $uow->expects(self::once())->method('recomputeSingleEntityChangeSet');
++
++        $sut = new TimesheetSubscriber([$calculator]);
++        $sut->onFlush($this->createEventArgs($uow));
++    }
++
++    private function createEventArgs(UnitOfWork $uow): OnFlushEventArgs
++    {
++        $em = $this->createMock(EntityManagerInterface::class);
++        $em->method('getUnitOfWork')->willReturn($uow);
++        $em->method('getClassMetadata')->willReturn(new ClassMetadata(Timesheet::class));
++
++        return new OnFlushEventArgs($em);
++    }
+ }

@@ -1,0 +1,377 @@
+diff --git a/src/API/TimesheetController.php b/src/API/TimesheetController.php
+index cd153d6f..ac7732a3 100644
+--- a/src/API/TimesheetController.php
++++ b/src/API/TimesheetController.php
+@@ -27,6 +27,7 @@ use App\Repository\UserRepository;
+ use App\Timesheet\TimesheetService;
+ use App\Timesheet\TrackingMode\TrackingModeInterface;
+ use App\Utils\SearchTerm;
++use App\Validator\Constraints\TimesheetExported;
+ use App\Validator\MetaFieldValidator;
+ use App\Validator\ValidationFailedException;
+ use FOS\RestBundle\Controller\Annotations as Rest;
+@@ -44,6 +45,7 @@ use Symfony\Component\Routing\Attribute\Route;
+ use Symfony\Component\Security\Core\Authorization\AuthorizationCheckerInterface;
+ use Symfony\Component\Security\Http\Attribute\IsGranted;
+ use Symfony\Component\Validator\Constraints;
++use Symfony\Component\Validator\Validator\ValidatorInterface;
+ 
+ #[Route(path: '/timesheets')]
+ #[IsGranted('API')]
+@@ -557,7 +559,7 @@ final class TimesheetController extends BaseApiController
+     #[OA\Response(response: 200, description: 'Switches the exported state on the record and therefor locks / unlocks it for further updates. Needs edit_export_*_timesheet permission.', content: new OA\JsonContent(ref: '#/components/schemas/TimesheetEntity'))]
+     #[OA\Parameter(name: 'id', in: 'path', description: 'Timesheet ID to switch export state', required: true)]
+     #[Route(methods: ['PATCH'], path: '/{id}/export', name: 'export_timesheet', requirements: ['id' => '\d+'])]
+-    public function exportAction(Timesheet $timesheet): Response
++    public function exportAction(Timesheet $timesheet, ValidatorInterface $validator): Response
+     {
+         if ($timesheet->isExported() && !$this->isGranted('edit_exported_timesheet')) {
+             throw $this->createAccessDeniedException('User cannot edit an exported timesheet');
+@@ -565,6 +567,11 @@ final class TimesheetController extends BaseApiController
+ 
+         $timesheet->setExported(!$timesheet->isExported());
+ 
++        $errors = $validator->validate($timesheet, new TimesheetExported());
++        if ($errors->count() > 0) {
++            throw new ValidationFailedException($errors);
++        }
++
+         $this->service->saveTimesheet($timesheet);
+ 
+         return $this->renderEntity($timesheet, self::GROUPS_ENTITY);
+diff --git a/src/Repository/TimesheetRepository.php b/src/Repository/TimesheetRepository.php
+index 8123c8a3..c784d829 100644
+--- a/src/Repository/TimesheetRepository.php
++++ b/src/Repository/TimesheetRepository.php
+@@ -918,6 +918,8 @@ class TimesheetRepository extends EntityRepository
+     }
+ 
+     /**
++     * Running timesheets are skipped, because their duration and rate will still change.
++     *
+      * @param Timesheet[]|int[] $timesheets
+      */
+     public function setExported(array $timesheets): void
+@@ -931,6 +933,7 @@ class TimesheetRepository extends EntityRepository
+                 ->update(Timesheet::class, 't')
+                 ->set('t.exported', ':exported')
+                 ->where($qb->expr()->in('t.id', ':ids'))
++                ->andWhere($qb->expr()->isNotNull('t.end'))
+                 ->setParameter('exported', true, Types::BOOLEAN)
+                 ->setParameter('ids', $timesheets)
+                 ->getQuery()
+diff --git a/src/Validator/Constraints/TimesheetExported.php b/src/Validator/Constraints/TimesheetExported.php
+index fa169791..0823a794 100644
+--- a/src/Validator/Constraints/TimesheetExported.php
++++ b/src/Validator/Constraints/TimesheetExported.php
+@@ -12,9 +12,11 @@ namespace App\Validator\Constraints;
+ final class TimesheetExported extends TimesheetConstraint
+ {
+     public const TIMESHEET_EXPORTED = 'kimai-timesheet-exported-01';
++    public const TIMESHEET_RUNNING = 'kimai-timesheet-exported-02';
+ 
+     protected const ERROR_NAMES = [
+         self::TIMESHEET_EXPORTED => 'This timesheet is already exported.',
++        self::TIMESHEET_RUNNING => 'A running timesheet cannot be exported.',
+     ];
+ 
+     public string $message = 'This timesheet is already exported.';
+diff --git a/src/Validator/Constraints/TimesheetExportedValidator.php b/src/Validator/Constraints/TimesheetExportedValidator.php
+index 0e750065..723bf5a0 100644
+--- a/src/Validator/Constraints/TimesheetExportedValidator.php
++++ b/src/Validator/Constraints/TimesheetExportedValidator.php
+@@ -31,6 +31,17 @@ final class TimesheetExportedValidator extends ConstraintValidator
+             throw new UnexpectedTypeException($value, TimesheetEntity::class);
+         }
+ 
++        // the duration and rate of a running timesheet will still change
++        if ($value->isExported() && $value->isRunning()) {
++            $this->context->buildViolation(TimesheetExported::getErrorName(TimesheetExported::TIMESHEET_RUNNING))
++                ->atPath('exported')
++                ->setTranslationDomain('validators')
++                ->setCode(TimesheetExported::TIMESHEET_RUNNING)
++                ->addViolation();
++
++            return;
++        }
++
+         if ($value->getId() === null) {
+             return;
+         }
+diff --git a/tests/API/TimesheetControllerTest.php b/tests/API/TimesheetControllerTest.php
+index 50910e56..c7d359e4 100644
+--- a/tests/API/TimesheetControllerTest.php
++++ b/tests/API/TimesheetControllerTest.php
+@@ -2116,6 +2116,78 @@ class TimesheetControllerTest extends APIControllerBaseTestCase
+         $this->assertEntityNotFoundForPatch(User::ROLE_ADMIN, '/api/timesheets/' . PHP_INT_MAX . '/export', []);
+     }
+ 
++    private function createRunningTimesheet(bool $exported = false): Timesheet
++    {
++        $fixture = new TimesheetFixtures($this->getUserByRole(User::ROLE_USER));
++        $fixture->setFixedStartDate(new \DateTime('-2 hours'));
++        $fixture->setAmountRunning(1);
++        $fixture->setExported($exported);
++
++        return $this->importFixture($fixture)[0];
++    }
++
++    private function assertExportedState(bool $expected, int $id): void
++    {
++        $em = $this->getEntityManager();
++        $em->clear();
++        $timesheet = $em->getRepository(Timesheet::class)->find($id);
++        self::assertInstanceOf(Timesheet::class, $timesheet);
++        self::assertSame($expected, $timesheet->isExported());
++    }
++
++    /**
++     * @see https://github.com/kimai/kimai/issues/6384
++     */
++    public function testExportNotAllowedForRunningTimesheet(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_TEAMLEAD);
++        $id = $this->createRunningTimesheet()->getId();
++        self::assertNotNull($id);
++
++        $this->request($client, '/api/timesheets/' . $id . '/export', 'PATCH');
++
++        self::assertEquals(400, $client->getResponse()->getStatusCode());
++        self::assertStringContainsString('A running timesheet cannot be exported.', (string) $client->getResponse()->getContent());
++        $this->assertExportedState(false, $id);
++    }
++
++    public function testExportCanBeRemovedFromRunningTimesheet(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_ADMIN);
++        $id = $this->createRunningTimesheet(true)->getId();
++        self::assertNotNull($id);
++
++        $this->request($client, '/api/timesheets/' . $id . '/export', 'PATCH');
++
++        self::assertTrue($client->getResponse()->isSuccessful());
++        $this->assertExportedState(false, $id);
++    }
++
++    public function testStopActionIsStillPossibleForExportedTimesheet(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_TEAMLEAD);
++        $id = $this->createRunningTimesheet(true)->getId();
++        self::assertNotNull($id);
++
++        $this->request($client, '/api/timesheets/' . $id . '/stop', 'PATCH');
++
++        self::assertTrue($client->getResponse()->isSuccessful());
++        $this->assertExportedState(true, $id);
++    }
++
++    public function testPatchActionCannotExportRunningTimesheet(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_TEAMLEAD);
++        $id = $this->createRunningTimesheet()->getId();
++        self::assertNotNull($id);
++
++        $this->request($client, '/api/timesheets/' . $id, 'PATCH', [], (string) json_encode(['exported' => true]));
++
++        self::assertEquals(400, $client->getResponse()->getStatusCode());
++        $this->assertApiCallValidationError($client->getResponse(), ['exported']);
++        $this->assertExportedState(false, $id);
++    }
++
+     public function testMetaActionThrowsNotFound(): void
+     {
+         $this->assertEntityNotFoundForPatch(User::ROLE_ADMIN, '/api/timesheets/' . PHP_INT_MAX . '/meta', []);
+diff --git a/tests/Controller/ExportControllerTest.php b/tests/Controller/ExportControllerTest.php
+index 7796f0c0..9f148f12 100644
+--- a/tests/Controller/ExportControllerTest.php
++++ b/tests/Controller/ExportControllerTest.php
+@@ -15,6 +15,7 @@ use App\Entity\Timesheet;
+ use App\Entity\User;
+ use App\Event\ExportItemsQueryEvent;
+ use App\Export\TooManyItemsExportException;
++use App\Repository\Query\TimesheetQuery;
+ use App\Tests\DataFixtures\ExportTemplateFixtures;
+ use App\Tests\DataFixtures\TimesheetFixtures;
+ use Doctrine\ORM\EntityManager;
+@@ -432,6 +433,33 @@ class ExportControllerTest extends AbstractControllerBaseTestCase
+         }
+     }
+ 
++    public function testExportActionDoesNotMarkRunningTimesheetsAsExported(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_ADMIN);
++
++        $fixture = new TimesheetFixtures($this->getUserByRole(User::ROLE_USER), 2);
++        $fixture->setAmountRunning(1);
++        $fixture->setFixedStartDate(new \DateTime('first day of this month 08:00:00'));
++        $this->importFixture($fixture);
++
++        $this->request($client, '/export/');
++        self::assertTrue($client->getResponse()->isSuccessful());
++
++        $this->submitExport($client, ['renderer' => 'print', 'markAsExported' => 1, 'state' => TimesheetQuery::STATE_ALL]);
++        self::assertTrue($client->getResponse()->isSuccessful());
++
++        // all 3 records + the summary footer are part of the export
++        self::assertCount(4, $client->getCrawler()->filter('section.export div#export-records table.dataTable tbody tr'));
++
++        $em = $this->getEntityManager();
++        $em->clear();
++        $timesheets = $em->getRepository(Timesheet::class)->findAll();
++        self::assertCount(3, $timesheets);
++        foreach ($timesheets as $timesheet) {
++            self::assertSame(!$timesheet->isRunning(), $timesheet->isExported());
++        }
++    }
++
+     public function testCreateTemplateIsSecure(): void
+     {
+         $this->assertUrlIsSecured('/export/template-create');
+diff --git a/tests/Controller/TimesheetTeamControllerTest.php b/tests/Controller/TimesheetTeamControllerTest.php
+index 5d72d42b..55a60c7a 100644
+--- a/tests/Controller/TimesheetTeamControllerTest.php
++++ b/tests/Controller/TimesheetTeamControllerTest.php
+@@ -585,4 +585,61 @@ class TimesheetTeamControllerTest extends AbstractControllerBaseTestCase
+         self::assertTrue($form->has('timesheet_admin_edit_form[end_time]'));
+         self::assertTrue($form->has('timesheet_admin_edit_form[duration]'));
+     }
++
++    public function testMultiUpdateCannotExportRunningTimesheets(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_SUPER_ADMIN);
++
++        $fixture = new TimesheetFixtures($this->getUserByRole(User::ROLE_USER), 1);
++        $fixture->setAmountRunning(1);
++        $fixture->setFixedStartDate(new \DateTime('-2 hours'));
++        $ids = [];
++        foreach ($this->importFixture($fixture) as $timesheet) {
++            $ids[] = $timesheet->getId();
++        }
++        self::assertCount(2, $ids);
++
++        $this->assertAccessIsGranted($client, '/team/timesheet/');
++        $form = $client->getCrawler()->filter('form[name=multi_update_table]')->form();
++        $form->getFormNode()->setAttribute('action', $this->createUrl('/team/timesheet/multi-update'));
++        $client->submit($form, ['multi_update_table' => ['entities' => implode(',', $ids)]]);
++        self::assertTrue($client->getResponse()->isSuccessful());
++
++        $form = $client->getCrawler()->filter('form[name=timesheet_multi_update]')->form();
++        $client->submit($form, ['timesheet_multi_update' => ['exported' => true]]);
++
++        self::assertTrue($client->getResponse()->isSuccessful());
++        self::assertStringContainsString('A running timesheet cannot be exported.', (string) $client->getResponse()->getContent());
++
++        $em = $this->getEntityManager();
++        $em->clear();
++        foreach ($em->getRepository(Timesheet::class)->findAll() as $timesheet) {
++            self::assertFalse($timesheet->isExported());
++        }
++    }
++
++    public function testEditActionCannotExportRunningTimesheet(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_SUPER_ADMIN);
++
++        $fixture = new TimesheetFixtures($this->getUserByRole(User::ROLE_USER));
++        $fixture->setAmountRunning(1);
++        $fixture->setFixedStartDate(new \DateTime('-2 hours'));
++        $id = $this->importFixture($fixture)[0]->getId();
++
++        $this->request($client, '/team/timesheet/' . $id . '/edit');
++        self::assertTrue($client->getResponse()->isSuccessful());
++
++        $form = $client->getCrawler()->filter('form[name=timesheet_admin_edit_form]')->form();
++        $client->submit($form, ['timesheet_admin_edit_form' => ['exported' => true]]);
++
++        self::assertTrue($client->getResponse()->isSuccessful());
++        self::assertStringContainsString('A running timesheet cannot be exported.', (string) $client->getResponse()->getContent());
++
++        $em = $this->getEntityManager();
++        $em->clear();
++        $timesheet = $em->getRepository(Timesheet::class)->find($id);
++        self::assertInstanceOf(Timesheet::class, $timesheet);
++        self::assertFalse($timesheet->isExported());
++    }
+ }
+diff --git a/tests/Repository/TimesheetRepositoryTest.php b/tests/Repository/TimesheetRepositoryTest.php
+index ca8bb7e7..ed07f01a 100644
+--- a/tests/Repository/TimesheetRepositoryTest.php
++++ b/tests/Repository/TimesheetRepositoryTest.php
+@@ -26,6 +26,7 @@ use App\Repository\ProjectRepository;
+ use App\Repository\Query\TimesheetQuery;
+ use App\Repository\Query\TimesheetQueryHint;
+ use App\Repository\TimesheetRepository;
++use App\Tests\DataFixtures\TimesheetFixtures;
+ use App\Utils\Pagination;
+ use App\Utils\SearchTerm;
+ use Doctrine\ORM\PersistentCollection;
+@@ -816,4 +817,22 @@ class TimesheetRepositoryTest extends AbstractRepositoryTestCase
+         $timesheet->setUser($user)->setProject($newProject)->setActivity($newActivity);
+         self::assertEquals([], $repository->findMatchingRates($timesheet));
+     }
++
++    public function testSetExportedSkipsRunningTimesheets(): void
++    {
++        $fixture = new TimesheetFixtures($this->getUserByRole(User::ROLE_USER), 2);
++        $fixture->setAmountRunning(1);
++        $timesheets = $this->importFixture($fixture);
++        self::assertCount(3, $timesheets);
++
++        $em = $this->getEntityManager();
++        /** @var TimesheetRepository $repository */
++        $repository = $em->getRepository(Timesheet::class);
++        $repository->setExported($timesheets);
++        $em->clear();
++
++        foreach ($repository->findAll() as $timesheet) {
++            self::assertSame(!$timesheet->isRunning(), $timesheet->isExported());
++        }
++    }
+ }
+diff --git a/tests/Validator/Constraints/TimesheetExportedValidatorTest.php b/tests/Validator/Constraints/TimesheetExportedValidatorTest.php
+index 3a15e6be..c1bcf711 100644
+--- a/tests/Validator/Constraints/TimesheetExportedValidatorTest.php
++++ b/tests/Validator/Constraints/TimesheetExportedValidatorTest.php
+@@ -100,6 +100,7 @@ class TimesheetExportedValidatorTest extends ConstraintValidatorTestCase
+         $this->validator->initialize($this->context);
+ 
+         $timesheet = new Timesheet();
++        $timesheet->setEnd(new \DateTime());
+         $timesheet->setExported(true);
+ 
+         $this->validator->validate($timesheet, new TimesheetExported());
+@@ -107,6 +108,19 @@ class TimesheetExportedValidatorTest extends ConstraintValidatorTestCase
+         $this->assertNoViolation();
+     }
+ 
++    public function testTriggersOnRunningTimesheet(): void
++    {
++        $timesheet = new Timesheet();
++        $timesheet->setExported(true);
++
++        $this->validator->validate($timesheet, new TimesheetExported());
++
++        $this->buildViolation('A running timesheet cannot be exported.')
++            ->atPath('property.path.exported')
++            ->setCode(TimesheetExported::TIMESHEET_RUNNING)
++            ->assertRaised();
++    }
++
+     public function testDoesNotTriggerIfNotExported(): void
+     {
+         $this->validator = $this->createMyValidator(false);
+diff --git a/translations/validators.en.xlf b/translations/validators.en.xlf
+index 41cbe717..a28ed7cc 100644
+--- a/translations/validators.en.xlf
++++ b/translations/validators.en.xlf
+@@ -94,6 +94,10 @@
+         <source>This timesheet is already exported.</source>
+         <target>This timesheet is already exported.</target>
+       </trans-unit>
++      <trans-unit id="zi2dWxg" resname="A running timesheet cannot be exported.">
++        <source>A running timesheet cannot be exported.</source>
++        <target>A running timesheet cannot be exported.</target>
++      </trans-unit>
+       <trans-unit id="gSAwscA" resname="Validation Failed">
+         <source>Validation Failed</source>
+         <target>There was a problem saving.</target>
