@@ -1,0 +1,160 @@
+diff --git a/src/Export/Package/SpoutSpreadsheet.php b/src/Export/Package/SpoutSpreadsheet.php
+index 7f3e8956..82031f17 100644
+--- a/src/Export/Package/SpoutSpreadsheet.php
++++ b/src/Export/Package/SpoutSpreadsheet.php
+@@ -10,6 +10,8 @@
+ namespace App\Export\Package;
+ 
+ use App\Constants;
++use App\Export\Package\CellFormatter\TextFormatter;
++use App\Utils\StringHelper;
+ use OpenSpout\Common\Entity\Cell;
+ use OpenSpout\Common\Entity\Cell\StringCell;
+ use OpenSpout\Common\Entity\Row;
+@@ -111,6 +113,10 @@ class SpoutSpreadsheet implements SpreadsheetPackage
+         $i = 0;
+         foreach ($columns as $column) {
+             if (!$isTotalsRow && \is_string($column)) {
++                if ($this->writer instanceof XLSXWriter) {
++                    // OpenSpout throws an exception for longer texts, CSV files have no such limit
++                    $column = (string) StringHelper::ensureMaxLength($column, TextFormatter::MAX_CHARACTERS_PER_CELL);
++                }
+                 $tmp[] = new StringCell($column, $this->styles[$i++]);
+             } else {
+                 $tmp[] = Cell::fromValue($column, $this->styles[$i++]); // @phpstan-ignore argument.type
+diff --git a/tests/Export/Base/XlsxRendererTest.php b/tests/Export/Base/XlsxRendererTest.php
+index ba24da07..b4c2b4c0 100644
+--- a/tests/Export/Base/XlsxRendererTest.php
++++ b/tests/Export/Base/XlsxRendererTest.php
+@@ -9,15 +9,27 @@
+ 
+ namespace App\Tests\Export\Base;
+ 
++use App\Entity\Activity;
++use App\Entity\ActivityMeta;
++use App\Entity\Customer;
++use App\Entity\CustomerMeta;
++use App\Entity\Project;
++use App\Entity\ProjectMeta;
++use App\Entity\Tag;
++use App\Entity\Timesheet;
++use App\Entity\TimesheetMeta;
+ use App\Entity\User;
+ use App\Export\Base\AbstractSpreadsheetRenderer;
+ use App\Export\Base\XlsxRenderer;
+ use App\Export\ColumnConverter;
+ use App\Export\Package\SpoutSpreadsheet;
+ use App\Export\Renderer\XlsxRendererFactory;
++use App\Repository\Query\TimesheetQuery;
+ use App\Tests\Export\Renderer\AbstractRendererTestCase;
+ use App\Tests\Mocks\MetaFieldColumnSubscriberMock;
++use OpenSpout\Reader\XLSX\Reader;
+ use PHPUnit\Framework\Attributes\CoversClass;
++use PHPUnit\Framework\Attributes\DataProvider;
+ use PHPUnit\Framework\Attributes\Group;
+ use Symfony\Bundle\SecurityBundle\Security;
+ use Symfony\Component\EventDispatcher\EventDispatcher;
+@@ -81,4 +93,70 @@ class XlsxRendererTest extends AbstractRendererTestCase
+ 
+         self::assertFalse(file_exists($file->getRealPath()));
+     }
++
++    /**
++     * @return iterable<array{string}>
++     */
++    public static function getFreeTextFields(): iterable
++    {
++        yield ['description'];
++        yield ['tag'];
++        yield ['timesheet custom field'];
++        yield ['customer custom field'];
++        yield ['project custom field'];
++        yield ['activity custom field'];
++    }
++
++    /**
++     * Excel allows 32767 characters per cell and OpenSpout throws an exception for longer texts, see #6298.
++     */
++    #[DataProvider('getFreeTextFields')]
++    public function testRenderCutsTextExceedingTheExcelCellLimit(string $field): void
++    {
++        // multibyte, because the limit is counted in characters and not in bytes
++        $text = 'start' . str_repeat('ä', 32763);
++        self::assertSame(32768, mb_strlen($text));
++
++        $customer = new Customer('Customer Name');
++        $project = new Project();
++        $project->setCustomer($customer);
++        $activity = new Activity();
++        $timesheet = new Timesheet();
++        $timesheet->setProject($project);
++        $timesheet->setActivity($activity);
++        $timesheet->setBegin(new \DateTime());
++
++        match ($field) {
++            'description' => $timesheet->setDescription($text),
++            'tag' => $timesheet->addTag((new Tag())->setName($text)),
++            'timesheet custom field' => $timesheet->setMetaField((new TimesheetMeta())->setName('foo')->setValue($text)),
++            'customer custom field' => $customer->setMetaField((new CustomerMeta())->setName('customer-foo')->setValue($text)),
++            'project custom field' => $project->setMetaField((new ProjectMeta())->setName('project-foo')->setValue($text)),
++            'activity custom field' => $activity->setMetaField((new ActivityMeta())->setName('activity-foo')->setValue($text)),
++            default => self::fail('Unknown field: ' . $field),
++        };
++
++        $response = $this->getAbstractRenderer()->render([$timesheet], new TimesheetQuery());
++        self::assertInstanceOf(BinaryFileResponse::class, $response);
++        $filename = $response->getFile()->getPathname();
++
++        $longTexts = [];
++        $reader = new Reader();
++        $reader->open($filename);
++        foreach ($reader->getSheetIterator() as $sheet) {
++            foreach ($sheet->getRowIterator() as $row) {
++                foreach ($row->toArray() as $value) {
++                    if (\is_string($value) && str_starts_with($value, 'start')) {
++                        $longTexts[] = $value;
++                    }
++                }
++            }
++        }
++        $reader->close();
++        unlink($filename);
++
++        self::assertCount(1, $longTexts);
++        self::assertSame(32767, mb_strlen($longTexts[0]));
++        self::assertTrue(str_starts_with($text, $longTexts[0]));
++    }
+ }
+diff --git a/tests/Export/Package/SpoutSpreadsheetTest.php b/tests/Export/Package/SpoutSpreadsheetTest.php
+index 47eb0377..e43a9e5e 100644
+--- a/tests/Export/Package/SpoutSpreadsheetTest.php
++++ b/tests/Export/Package/SpoutSpreadsheetTest.php
+@@ -10,6 +10,7 @@
+ namespace App\Tests\Export\Package;
+ 
+ use App\Export\Package\CellFormatter\DefaultFormatter;
++use App\Export\Package\CellFormatter\TextFormatter;
+ use App\Export\Package\Column;
+ use App\Export\Package\SpoutSpreadsheet;
+ use OpenSpout\Writer\CSV\Writer;
+@@ -49,4 +50,20 @@ class SpoutSpreadsheetTest extends TestCase
+ 
+         self::assertGreaterThan(0, filesize($this->filename));
+     }
++
++    public function testCsvTextIsNotLimitedToTheExcelCellLimit(): void
++    {
++        $translator = $this->createMock(TranslatorInterface::class);
++        $translator->method('trans')->willReturnArgument(0);
++
++        $text = str_repeat('a', TextFormatter::MAX_CHARACTERS_PER_CELL + 1);
++
++        $spreadsheetPackage = new SpoutSpreadsheet(new Writer(), $translator);
++        $spreadsheetPackage->open($this->filename);
++        $spreadsheetPackage->setColumns([new Column('Foo', new DefaultFormatter())]);
++        $spreadsheetPackage->addRow([$text]);
++        $spreadsheetPackage->save();
++
++        self::assertStringContainsString($text, (string) file_get_contents($this->filename));
++    }
+ }

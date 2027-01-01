@@ -1,0 +1,94 @@
+diff --git a/src/Controller/QuickEntryController.php b/src/Controller/QuickEntryController.php
+index 35da3c70..25834045 100644
+--- a/src/Controller/QuickEntryController.php
++++ b/src/Controller/QuickEntryController.php
+@@ -332,6 +332,7 @@ final class QuickEntryController extends AbstractController
+             'form' => $form->createView(),
+             'metaColumns' => $metaFields,
+             'locked' => $locked,
++            'allowOverlapping' => $this->configuration->isTimesheetAllowOverlappingRecords(),
+             'user' => $user,
+             'query' => $query,
+         ]);
+diff --git a/templates/quick-entry/index.html.twig b/templates/quick-entry/index.html.twig
+index 65248de1..d1489d85 100644
+--- a/templates/quick-entry/index.html.twig
++++ b/templates/quick-entry/index.html.twig
+@@ -9,6 +9,16 @@
+ {% endblock %}
+ 
+ {% block main %}
++    {% if not allowOverlapping %}
++        {% set warningMsg %}
++            {{ 'quick_entry.overlapping_disabled'|trans({'%setting%': 'timesheet.rules.allow_overlapping_records'|trans({}, 'system-configuration')}) }}
++            {% if is_granted('system_configuration') %}
++                <a href="{{ path('system_configuration_section', {'section': 'timesheet'}) }}" class="alert-link">{{ 'edit'|trans }}</a>
++            {% endif %}
++        {% endset %}
++        {% from '@theme/components/alert.html.twig' import alert %}
++        {{ alert({type: 'warning', description: warningMsg|raw, important: false, id: 'quick_entry_overlapping_warning'}) }}
++    {% endif %}
+     {% embed '@theme/embeds/card.html.twig' %}
+         {% import "macros/widgets.html.twig" as widgets %}
+         {% block box_attributes %}id="quick_entry_box"{% endblock %}
+diff --git a/tests/Controller/QuickEntryControllerTest.php b/tests/Controller/QuickEntryControllerTest.php
+index 666c3b48..929bf62d 100644
+--- a/tests/Controller/QuickEntryControllerTest.php
++++ b/tests/Controller/QuickEntryControllerTest.php
+@@ -68,6 +68,41 @@ class QuickEntryControllerTest extends AbstractControllerBaseTestCase
+         self::assertCount(10, $columns);
+     }
+ 
++    public function testIndexActionShowsNoOverlappingWarningByDefault(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_SUPER_ADMIN);
++        $this->request($client, '/quick_entry/');
++        self::assertTrue($client->getResponse()->isSuccessful());
++
++        self::assertEquals(0, $client->getCrawler()->filter('#quick_entry_overlapping_warning')->count());
++    }
++
++    public function testIndexActionWarnsIfOverlappingRecordsAreDisallowed(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_USER);
++        $this->setSystemConfiguration('timesheet.rules.allow_overlapping_records', false);
++        $this->request($client, '/quick_entry/');
++        self::assertTrue($client->getResponse()->isSuccessful());
++
++        $warning = $client->getCrawler()->filter('#quick_entry_overlapping_warning.alert-warning');
++        self::assertEquals(1, $warning->count());
++        self::assertStringContainsString('Allow overlapping time entries', $warning->text());
++        // users without access to the system configuration do not see the link
++        self::assertEquals(0, $warning->filter('a.alert-link')->count());
++    }
++
++    public function testIndexActionWarningLinksToSettingsForAdmins(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_SUPER_ADMIN);
++        $this->setSystemConfiguration('timesheet.rules.allow_overlapping_records', false);
++        $this->request($client, '/quick_entry/');
++        self::assertTrue($client->getResponse()->isSuccessful());
++
++        $link = $client->getCrawler()->filter('#quick_entry_overlapping_warning a.alert-link');
++        self::assertEquals(1, $link->count());
++        self::assertEquals($this->createUrl('/admin/system-config/edit/timesheet'), $link->attr('href'));
++    }
++
+     public function testIndexActionWith(): void
+     {
+         $client = $this->getClientForAuthenticatedUser();
+diff --git a/translations/messages.en.xlf b/translations/messages.en.xlf
+index 6111cd0f..a12c22bb 100644
+--- a/translations/messages.en.xlf
++++ b/translations/messages.en.xlf
+@@ -1522,6 +1522,10 @@
+         <source>quick_entry.title</source>
+         <target>Weekly hours</target>
+       </trans-unit>
++      <trans-unit id="T8oScEY" resname="quick_entry.overlapping_disabled">
++        <source>quick_entry.overlapping_disabled</source>
++        <target>Weekly hours need the setting "%setting%": new entries of a day usually get the same start time, so they can overlap and saving them can fail.</target>
++      </trans-unit>
+       <trans-unit id="IPHM4iP" resname="updated_at">
+         <source>Updated at</source>
+         <target>Updated at</target>

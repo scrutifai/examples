@@ -1,0 +1,525 @@
+diff --git a/src/Doctrine/TimesheetSubscriber.php b/src/Doctrine/TimesheetSubscriber.php
+index fdba2098..5d3f337a 100644
+--- a/src/Doctrine/TimesheetSubscriber.php
++++ b/src/Doctrine/TimesheetSubscriber.php
+@@ -91,8 +91,16 @@ final class TimesheetSubscriber implements EventSubscriber, DataSubscriberInterf
+             ksort($this->sorted);
+         }
+ 
++        $duration = $entity->getDuration(false);
++
+         foreach ($this->sorted as $calculator) {
+             $calculator->calculate($entity, $changes);
++
++            // changing begin, end or break does not change the duration, that is done by a calculator:
++            // make sure that the following calculators know the previous duration of existing records
++            if ($changes !== [] && !\array_key_exists('duration', $changes) && $entity->getDuration(false) !== $duration) {
++                $changes['duration'] = [$duration, $entity->getDuration(false)];
++            }
+         }
+     }
+ }
+diff --git a/src/Timesheet/Calculator/RateCalculator.php b/src/Timesheet/Calculator/RateCalculator.php
+index ba0ee330..e8c3e0a7 100644
+--- a/src/Timesheet/Calculator/RateCalculator.php
++++ b/src/Timesheet/Calculator/RateCalculator.php
+@@ -11,6 +11,7 @@ namespace App\Timesheet\Calculator;
+ 
+ use App\Entity\Timesheet;
+ use App\Timesheet\CalculatorInterface;
++use App\Timesheet\RateCalculator\RateCalculatorMode;
+ use App\Timesheet\RateServiceInterface;
+ 
+ /**
+@@ -18,16 +19,20 @@ use App\Timesheet\RateServiceInterface;
+  */
+ final class RateCalculator implements CalculatorInterface
+ {
+-    public function __construct(private readonly RateServiceInterface $service)
++    public function __construct(
++        private readonly RateServiceInterface $service,
++        private readonly RateCalculatorMode $calculatorMode
++    )
+     {
+     }
+ 
+     public function calculate(Timesheet $record, array $changeset): void
+     {
+         $rate = $this->service->calculate($record);
++        $internalRate = $this->getStoredInternalRate($record, $changeset, $rate->getInternalRate());
+ 
+         $record->setRate($rate->getRate());
+-        $record->setInternalRate($rate->getInternalRate());
++        $record->setInternalRate($internalRate ?? $rate->getInternalRate());
+ 
+         if ($rate->getHourlyRate() !== null) {
+             $record->setHourlyRate($rate->getHourlyRate());
+@@ -38,6 +43,73 @@ final class RateCalculator implements CalculatorInterface
+         }
+     }
+ 
++    /**
++     * Existing records must keep their internal rate, even if the base rates were changed in the meantime.
++     * The hourly rate is stored with the record and re-used, but for the internal rate only the total is known.
++     *
++     * @param array<string, array<mixed, mixed>> $changeset
++     * @return float|null null if the internal rate needs to be calculated from the current base rates
++     */
++    private function getStoredInternalRate(Timesheet $record, array $changeset, float $currentRate): ?float
++    {
++        $storedRate = $record->getInternalRate();
++
++        // new records have an empty changeset, the internal rate is null after the rates were reset
++        if ($changeset === [] || $storedRate === null || $record->isRunning()) {
++            return null;
++        }
++
++        // the internal rate can depend on all of these fields
++        foreach (['project', 'activity', 'user', 'hourlyRate', 'fixedRate', 'internalRate'] as $field) {
++            if (\array_key_exists($field, $changeset)) {
++                return null;
++            }
++        }
++
++        // running records do not have a rate until they are stopped
++        if (\array_key_exists('end', $changeset) && $changeset['end'][0] === null) {
++            return null;
++        }
++
++        $duration = $record->getDuration() ?? 0;
++        $oldDuration = \array_key_exists('duration', $changeset) ? $changeset['duration'][0] : $duration;
++
++        if ($oldDuration === $duration) {
++            return $storedRate;
++        }
++
++        // records without a previous duration do not have a usable internal rate
++        if (!\is_int($oldDuration)) {
++            return null;
++        }
++
++        try {
++            $record->setDuration($oldDuration);
++            $oldRate = $this->service->calculate($record)->getInternalRate();
++        } finally {
++            $record->setDuration($duration);
++        }
++
++        // the base rates did not change since the record was saved, so there is no need to use the (rounded) total
++        if ($oldRate === $storedRate) {
++            return null;
++        }
++
++        // fixed internal rates do not depend on the duration
++        if ($record->getFixedRate() !== null && $oldRate === $currentRate) {
++            return $storedRate;
++        }
++
++        $seconds = $this->calculatorMode->roundDuration($oldDuration);
++        if ($seconds <= 0) {
++            return null;
++        }
++
++        $currency = $record->getProject()?->getCustomer()?->getCurrency();
++
++        return $this->calculatorMode->calculateRate($storedRate / ($seconds / 3600), $duration, $currency);
++    }
++
+     public function getPriority(): int
+     {
+         return 300;
+diff --git a/tests/API/TimesheetControllerTest.php b/tests/API/TimesheetControllerTest.php
+index 50910e56..963c5416 100644
+--- a/tests/API/TimesheetControllerTest.php
++++ b/tests/API/TimesheetControllerTest.php
+@@ -22,6 +22,7 @@ use App\Entity\Team;
+ use App\Entity\Timesheet;
+ use App\Entity\TimesheetMeta;
+ use App\Entity\User;
++use App\Entity\UserPreference;
+ use App\Tests\DataFixtures\TimesheetFixtures;
+ use App\Tests\Mocks\TimesheetTestMetaFieldSubscriberMock;
+ use App\Tests\Mocks\TimesheetTestUrlMetaFieldSubscriberMock;
+@@ -1254,6 +1255,143 @@ class TimesheetControllerTest extends APIControllerBaseTestCase
+         self::assertFalse($result['billable']);
+     }
+ 
++    /**
++     * @return iterable<string, array{array<string, string|bool>, float, float}>
++     */
++    public static function getPatchKeepsRatesData(): iterable
++    {
++        // the record was created with 2 hours, an hourly rate of 1000 and an internal hourly rate of 500
++        yield 'description' => [['description' => 'changed'], 2000.0, 1000.0];
++        yield 'billable' => [['billable' => false], 2000.0, 1000.0];
++        yield 'begin and end with same duration' => [['begin' => '2026-03-11T14:00:00', 'end' => '2026-03-11T16:00:00'], 2000.0, 1000.0];
++        yield 'longer duration' => [['end' => '2026-03-10T13:00:00'], 3000.0, 1500.0];
++        yield 'shorter duration' => [['end' => '2026-03-10T10:30:00'], 500.0, 250.0];
++    }
++
++    /**
++     * @see https://github.com/kimai/kimai/issues/6394
++     *
++     * @param array<string, string|bool> $data
++     */
++    #[DataProvider('getPatchKeepsRatesData')]
++    public function testPatchActionKeepsRatesAfterUserRatesChanged(array $data, float $expectedRate, float $expectedInternalRate): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_ADMIN);
++        $id = $this->createTimesheetAndChangeUserRates();
++
++        $json = json_encode($data);
++        self::assertIsString($json);
++        $this->request($client, '/api/timesheets/' . $id, 'PATCH', [], $json);
++        self::assertTrue($client->getResponse()->isSuccessful());
++
++        $em = $this->getEntityManager();
++        $em->clear();
++        $timesheet = $em->getRepository(Timesheet::class)->find($id);
++        self::assertInstanceOf(Timesheet::class, $timesheet);
++        self::assertEquals(1000, $timesheet->getHourlyRate());
++        self::assertEquals($expectedRate, $timesheet->getRate());
++        self::assertEquals($expectedInternalRate, $timesheet->getInternalRate());
++    }
++
++    public function testPatchActionRecalculatesRatesOnChangedActivity(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_ADMIN);
++        $id = $this->createTimesheetAndChangeUserRates();
++
++        $em = $this->getEntityManager();
++        $activity = new Activity();
++        $activity->setName('another activity');
++        $em->persist($activity);
++        $em->flush();
++
++        $json = json_encode(['activity' => $activity->getId()]);
++        self::assertIsString($json);
++        $this->request($client, '/api/timesheets/' . $id, 'PATCH', [], $json);
++        self::assertTrue($client->getResponse()->isSuccessful());
++
++        $em->clear();
++        $timesheet = $em->getRepository(Timesheet::class)->find($id);
++        self::assertInstanceOf(Timesheet::class, $timesheet);
++        self::assertEquals(1100, $timesheet->getHourlyRate());
++        self::assertEquals(2200, $timesheet->getRate());
++        self::assertEquals(1100, $timesheet->getInternalRate());
++    }
++
++    /**
++     * The stored internal rate is rounded (4.1667), it must not be extrapolated if the base rates did not change.
++     */
++    public function testPatchActionWithLongerDurationHasExactInternalRate(): void
++    {
++        $client = $this->getClientForAuthenticatedUser(User::ROLE_ADMIN);
++        $em = $this->getEntityManager();
++        $user = $this->getUserByRole(User::ROLE_ADMIN);
++        $user->setPreferenceValue(UserPreference::HOURLY_RATE, 100);
++        $user->setPreferenceValue(UserPreference::INTERNAL_RATE, 50);
++        $em->persist($user);
++
++        $timezone = new \DateTimeZone($user->getTimezone());
++        $timesheet = new Timesheet();
++        $timesheet->setUser($user);
++        $timesheet->setProject($em->getRepository(Project::class)->find(1));
++        $timesheet->setActivity($em->getRepository(Activity::class)->find(1));
++        $timesheet->setBegin(new \DateTime('2026-03-10 10:00:00', $timezone));
++        $timesheet->setEnd(new \DateTime('2026-03-10 10:05:00', $timezone));
++        $em->persist($timesheet);
++        $em->flush();
++        self::assertSame(4.1667, $timesheet->getInternalRate());
++        $id = $timesheet->getId();
++
++        $json = json_encode(['end' => '2026-03-10T18:00:00']);
++        self::assertIsString($json);
++        $this->request($client, '/api/timesheets/' . $id, 'PATCH', [], $json);
++        self::assertTrue($client->getResponse()->isSuccessful());
++
++        $em->clear();
++        $timesheet = $em->getRepository(Timesheet::class)->find($id);
++        self::assertInstanceOf(Timesheet::class, $timesheet);
++        self::assertSame(28800, $timesheet->getDuration());
++        self::assertSame(800.0, $timesheet->getRate());
++        self::assertSame(400.0, $timesheet->getInternalRate());
++    }
++
++    /**
++     * Creates a record of 2 hours with the rates 1000 / 500 (internal) and changes the users rates to 1100 / 550 afterwards.
++     */
++    private function createTimesheetAndChangeUserRates(): int
++    {
++        $em = $this->getEntityManager();
++        $user = $this->getUserByRole(User::ROLE_ADMIN);
++        $user->setPreferenceValue(UserPreference::HOURLY_RATE, 1000);
++        $user->setPreferenceValue(UserPreference::INTERNAL_RATE, 500);
++        $em->persist($user);
++        $em->flush();
++
++        $timezone = new \DateTimeZone($user->getTimezone());
++        $timesheet = new Timesheet();
++        $timesheet->setUser($user);
++        $timesheet->setProject($em->getRepository(Project::class)->find(1));
++        $timesheet->setActivity($em->getRepository(Activity::class)->find(1));
++        $timesheet->setBegin(new \DateTime('2026-03-10 10:00:00', $timezone));
++        $timesheet->setEnd(new \DateTime('2026-03-10 12:00:00', $timezone));
++        $em->persist($timesheet);
++        $em->flush();
++
++        self::assertEquals(1000, $timesheet->getHourlyRate());
++        self::assertEquals(2000, $timesheet->getRate());
++        self::assertEquals(1000, $timesheet->getInternalRate());
++
++        $user->setPreferenceValue(UserPreference::HOURLY_RATE, 1100);
++        $user->setPreferenceValue(UserPreference::INTERNAL_RATE, 550);
++        $em->persist($user);
++        $em->flush();
++        $em->clear();
++
++        $id = $timesheet->getId();
++        self::assertIsInt($id);
++
++        return $id;
++    }
++
+     public function testPatchActionRejectsReassigningOwnTimesheetToTeamRestrictedVisibleProject(): void
+     {
+         $client = $this->getClientForAuthenticatedUser(User::ROLE_USER);
+diff --git a/tests/Timesheet/Calculator/RateCalculatorTest.php b/tests/Timesheet/Calculator/RateCalculatorTest.php
+index 7b9cfae3..a9761acc 100644
+--- a/tests/Timesheet/Calculator/RateCalculatorTest.php
++++ b/tests/Timesheet/Calculator/RateCalculatorTest.php
+@@ -20,6 +20,9 @@ use App\Entity\User;
+ use App\Entity\UserPreference;
+ use App\Tests\Mocks\RateServiceFactory;
+ use App\Timesheet\Calculator\RateCalculator;
++use App\Timesheet\RateCalculator\ClassicRateCalculator;
++use App\Timesheet\RateCalculator\DecimalRateCalculator;
++use App\Timesheet\RateCalculator\RateCalculatorMode;
+ use App\Timesheet\RateService;
+ use PHPUnit\Framework\Attributes\CoversClass;
+ use PHPUnit\Framework\Attributes\DataProvider;
+@@ -44,7 +47,7 @@ class RateCalculatorTest extends TestCase
+         $record->setActivity(new Activity());
+         $record->setUser($this->getTestUser());
+ 
+-        $sut = new RateCalculator($this->getRateService());
++        $sut = new RateCalculator($this->getRateService(), new ClassicRateCalculator());
+         $sut->calculate($record, []);
+         self::assertEquals($rate, $record->getRate());
+     }
+@@ -68,7 +71,7 @@ class RateCalculatorTest extends TestCase
+         $record->setActivity(new Activity());
+         $record->setUser($this->getTestUser());
+ 
+-        $sut = new RateCalculator($this->getRateService());
++        $sut = new RateCalculator($this->getRateService(), new ClassicRateCalculator());
+         $sut->calculate($record, []);
+         self::assertEquals(10, $record->getRate());
+     }
+@@ -180,12 +183,187 @@ class RateCalculatorTest extends TestCase
+             $rates[] = $rate;
+         }
+ 
+-        $sut = new RateCalculator($this->getRateService([], $rates));
++        $sut = new RateCalculator($this->getRateService([], $rates), new ClassicRateCalculator());
+         $sut->calculate($timesheet, []);
+         self::assertEquals($expectedRate, $timesheet->getRate());
+         self::assertEquals($expectedInternalRate, $timesheet->getInternalRate());
+     }
+ 
++    /**
++     * The record was saved with 2 hours and the rates 1000 / 500 (internal), the user has the rates 1100 / 550 (internal) now.
++     *
++     * @return iterable<string, array{array<string, array<mixed>>, int, float|null, float}>
++     */
++    public static function getExistingRecordData(): iterable
++    {
++        // changeset, new duration, stored internal rate, expected internal rate
++        yield 'description' => [['description' => ['foo', 'bar']], 7200, 1000.0, 1000.0];
++        yield 'billable' => [['billable' => [true, false]], 7200, 1000.0, 1000.0];
++        yield 'internal rate of zero' => [['description' => ['foo', 'bar']], 7200, 0.0, 0.0];
++        yield 'longer duration' => [['duration' => [7200, 10800]], 10800, 1000.0, 1500.0];
++        yield 'shorter duration' => [['duration' => [7200, 1800]], 1800, 1000.0, 250.0];
++        yield 'duration changed back by calculator' => [['duration' => [7200, 7300]], 7200, 1000.0, 1000.0];
++        // these need to be calculated with the current rates
++        yield 'new record' => [[], 7200, 1000.0, 1100.0];
++        yield 'record without internal rate' => [['description' => ['foo', 'bar']], 7200, null, 1100.0];
++        yield 'record without internal rate, longer duration' => [['duration' => [7200, 10800]], 10800, null, 1650.0];
++        yield 'stopped record' => [['end' => [null, new \DateTime()], 'duration' => [0, 7200]], 7200, 0.0, 1100.0];
++        yield 'previous duration was zero' => [['duration' => [0, 7200]], 7200, 1000.0, 1100.0];
++        yield 'previous duration was null' => [['duration' => [null, 7200]], 7200, 1000.0, 1100.0];
++        foreach (['project', 'activity', 'user', 'hourlyRate', 'fixedRate', 'internalRate'] as $field) {
++            yield $field => [[$field => [1, 2]], 7200, 1000.0, 1100.0];
++        }
++    }
++
++    /**
++     * @see https://github.com/kimai/kimai/issues/6394
++     *
++     * @param array<string, array<mixed>> $changeset
++     */
++    #[DataProvider('getExistingRecordData')]
++    public function testInternalRateOfExistingRecord(array $changeset, int $duration, ?float $internalRate, float $expectedInternalRate): void
++    {
++        $record = $this->createExistingRecord($duration, $internalRate, $this->getTestUser(1100, 550));
++        $record->setHourlyRate(1000);
++
++        $sut = new RateCalculator($this->getRateService(), new ClassicRateCalculator());
++        $sut->calculate($record, $changeset);
++
++        self::assertEquals(1000, $record->getHourlyRate());
++        self::assertEquals(1000 * $duration / 3600, $record->getRate());
++        self::assertEquals($expectedInternalRate, $record->getInternalRate());
++    }
++
++    public function testInternalRateOfExistingRecordWithoutCurrentInternalRate(): void
++    {
++        $record = $this->createExistingRecord(10800, 1000.0, $this->getTestUser(1100, 0));
++        $record->setHourlyRate(1000);
++
++        $sut = new RateCalculator($this->getRateService(), new ClassicRateCalculator());
++        $sut->calculate($record, ['duration' => [7200, 10800]]);
++
++        self::assertEquals(1500, $record->getInternalRate());
++    }
++
++    public function testInternalRateOfRunningRecordIsZero(): void
++    {
++        $record = $this->createExistingRecord(7200, 1000.0, $this->getTestUser(1100, 550));
++        $record->setHourlyRate(1000);
++        $record->setEnd(null);
++
++        $sut = new RateCalculator($this->getRateService(), new ClassicRateCalculator());
++        $sut->calculate($record, ['end' => [new \DateTime(), null]]);
++
++        self::assertEquals(0, $record->getRate());
++        self::assertEquals(0, $record->getInternalRate());
++    }
++
++    /**
++     * The hourly rate is stored including the factor and re-used, the internal rate must not lose the factor either.
++     */
++    public function testInternalRateOfExistingRecordKeepsFactor(): void
++    {
++        $rules = ['all' => ['days' => ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'], 'factor' => 1.5]];
++        $sut = new RateCalculator($this->getRateService($rules), new ClassicRateCalculator());
++
++        $record = $this->createExistingRecord(7200, null, $this->getTestUser(1000, 500));
++        $sut->calculate($record, []);
++        self::assertEquals(1500, $record->getHourlyRate());
++        self::assertEquals(3000, $record->getRate());
++        self::assertEquals(1500, $record->getInternalRate());
++
++        $sut->calculate($record, ['description' => ['foo', 'bar']]);
++        self::assertEquals(3000, $record->getRate());
++        self::assertEquals(1500, $record->getInternalRate());
++
++        $record->setDuration(10800);
++        $sut->calculate($record, ['duration' => [7200, 10800]]);
++        self::assertEquals(4500, $record->getRate());
++        self::assertEquals(2250, $record->getInternalRate());
++    }
++
++    /**
++     * @return iterable<string, array{RateCalculatorMode, float, float, int, int, float}>
++     */
++    public static function getInternalRateRoundingData(): iterable
++    {
++        // mode, old internal rate, new internal rate, old duration, new duration, expected internal rate
++        // 5 minutes at 50 are stored as 4.1667: extrapolating that total to 8 hours would result in 400.0032
++        yield 'classic, same rate' => [new ClassicRateCalculator(), 50, 50, 300, 28800, 400.0];
++        // 5 minutes = 0.08 hours at 47.35 are stored as 3.79: extrapolating that total to 8 hours would result in 379.00
++        yield 'decimal, same rate' => [new DecimalRateCalculator(), 47.35, 47.35, 300, 28800, 378.8];
++        // 10 minutes = 0.17 hours at 50 are stored as 8.50: using the exact duration of 10 minutes would result in 408.00
++        yield 'decimal, changed rate' => [new DecimalRateCalculator(), 50, 77, 600, 28800, 400.0];
++    }
++
++    #[DataProvider('getInternalRateRoundingData')]
++    public function testInternalRateOfExistingRecordIsNotDistortedByRounding(RateCalculatorMode $mode, float $oldRate, float $newRate, int $oldDuration, int $duration, float $expectedInternalRate): void
++    {
++        $user = $this->getTestUser(100, $oldRate);
++        $sut = new RateCalculator((new RateServiceFactory($this))->create([], [], $mode), $mode);
++
++        $record = $this->createExistingRecord($oldDuration, null, $user);
++        $sut->calculate($record, []);
++
++        $user->setPreferenceValue(UserPreference::INTERNAL_RATE, $newRate);
++        $record->setDuration($duration);
++        $sut->calculate($record, ['duration' => [$oldDuration, $duration]]);
++
++        self::assertSame($expectedInternalRate, $record->getInternalRate());
++    }
++
++    /**
++     * @return iterable<string, array{array<string, array<mixed>>, int, float, bool, float}>
++     */
++    public static function getExistingFixedRateRecordData(): iterable
++    {
++        // changeset, new duration, stored internal rate, use rate rule, expected internal rate
++        yield 'hourly internal rate, description' => [['description' => ['foo', 'bar']], 7200, 1000.0, false, 1000.0];
++        yield 'hourly internal rate, duration' => [['duration' => [7200, 10800]], 10800, 1000.0, false, 1500.0];
++        yield 'fixed internal rate, description' => [['description' => ['foo', 'bar']], 7200, 30.0, true, 30.0];
++        yield 'fixed internal rate, duration' => [['duration' => [7200, 10800]], 10800, 30.0, true, 30.0];
++        yield 'fixed internal rate, stopped record' => [['end' => [null, new \DateTime()], 'duration' => [0, 7200]], 7200, 0.0, true, 40.0];
++    }
++
++    /**
++     * @param array<string, array<mixed>> $changeset
++     */
++    #[DataProvider('getExistingFixedRateRecordData')]
++    public function testInternalRateOfExistingRecordWithFixedRate(array $changeset, int $duration, float $internalRate, bool $useRule, float $expectedInternalRate): void
++    {
++        $rates = [];
++        if ($useRule) {
++            $rate = new ProjectRate();
++            $rate->setRate(60);
++            $rate->setInternalRate(40);
++            $rate->setIsFixed(true);
++            $rates[] = $rate;
++        }
++
++        $record = $this->createExistingRecord($duration, $internalRate, $this->getTestUser(1100, 550));
++        $record->setFixedRate(50);
++
++        $sut = new RateCalculator($this->getRateService([], $rates), new ClassicRateCalculator());
++        $sut->calculate($record, $changeset);
++
++        self::assertEquals(50, $record->getFixedRate());
++        self::assertEquals(50, $record->getRate());
++        self::assertEquals($expectedInternalRate, $record->getInternalRate());
++    }
++
++    private function createExistingRecord(int $duration, ?float $internalRate, User $user): Timesheet
++    {
++        $record = new Timesheet();
++        $record->setBegin(new \DateTime('-10 hours'));
++        $record->setEnd(new \DateTime());
++        $record->setDuration($duration);
++        $record->setInternalRate($internalRate);
++        $record->setActivity(new Activity());
++        $record->setUser($user);
++
++        return $record;
++    }
++
+     protected function getTestUser(?float $rate = 75.0, ?float $internalRate = 75.0): User
+     {
+         $user = new User();
+@@ -209,7 +387,7 @@ class RateCalculatorTest extends TestCase
+ 
+         self::assertEquals(0, $record->getRate());
+ 
+-        $sut = new RateCalculator($this->getRateService());
++        $sut = new RateCalculator($this->getRateService(), new ClassicRateCalculator());
+         $sut->calculate($record, []);
+         self::assertEquals(0, $record->getRate());
+     }
+@@ -234,7 +412,7 @@ class RateCalculatorTest extends TestCase
+ 
+         $record->setEnd($end);
+ 
+-        $sut = new RateCalculator($this->getRateService($rules));
++        $sut = new RateCalculator($this->getRateService($rules), new ClassicRateCalculator());
+         $sut->calculate($record, []);
+ 
+         self::assertEquals($expectedRate, $record->getRate());
